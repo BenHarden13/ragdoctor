@@ -106,15 +106,49 @@ class RetrievalResult(BaseModel):
 
 
 class TokenUsage(BaseModel):
-    """某一阶段对某个模型的 token 消耗。"""
+    """某一阶段对某个模型的 token 消耗。
+
+    口径（M2 起，两种「缓存」必须分清，否则成本表会一片 0）：
+    - prompt_tokens / completion_tokens 是**冷启动口径**：本项目 DiskCache 命中时也填
+      归档的原始值，用 requests == 0 表示「本次一分钱没花」。这样重跑评测时成本表
+      仍然显示「这条管线要花多少钱」——那才是选型要看的数字。
+    - cached_tokens 是 provider 端前缀缓存命中的输入 token：打折但仍要付钱，
+      与本地 DiskCache 命中完全是两件事。
+    """
 
     model: str = ""
-    prompt_tokens: int = 0
+    provider: str = Field(default="", description="价格表 key = provider:model")
+    prompt_tokens: int = Field(default=0, description="provider 口径，含 cached_tokens")
     completion_tokens: int = 0
+    cached_tokens: int = Field(default=0, description="命中 provider 前缀缓存的输入 token")
+    cache_write_tokens: int = Field(default=0, description="显式缓存创建的 token")
+    requests: int = Field(default=0, description="真实计费请求数；0 表示本地缓存命中")
+    attempts: int = Field(default=0, description="含重试的尝试次数")
+    billed_prompt_tokens: int | None = Field(
+        default=None, description="部分命中本地缓存时（如 embedding 批级）真实计费的输入 token"
+    )
+    billed_completion_tokens: int | None = None
 
     @property
     def total_tokens(self) -> int:
         return self.prompt_tokens + self.completion_tokens
+
+    def billed_tokens(self) -> tuple[int, int]:
+        """真实账单口径的 (输入, 输出) token。requests==0 即整段命中本地缓存，不花钱。"""
+        if self.requests == 0:
+            return (0, 0)
+        prompt = self.prompt_tokens if self.billed_prompt_tokens is None else self.billed_prompt_tokens
+        completion = (
+            self.completion_tokens
+            if self.billed_completion_tokens is None
+            else self.billed_completion_tokens
+        )
+        return (prompt, completion)
+
+    @property
+    def price_key(self) -> str:
+        """价格表查询键。同名模型在不同 provider 上价格能差几倍，必须带前缀。"""
+        return f"{self.provider}:{self.model}" if self.provider else self.model
 
 
 class RunRecord(BaseModel):
@@ -132,11 +166,58 @@ class RunRecord(BaseModel):
     usage: dict[str, TokenUsage] = Field(
         default_factory=dict, description="阶段名 -> token 消耗，如 embed_query / generate"
     )
-    cost_rmb: float = 0.0
+    cost_rmb: float = Field(default=0.0, description="标准成本：list 价 + 冷启动口径")
+    cost_billed_rmb: float = Field(default=0.0, description="本次真实账单（缓存命中为 0）")
+    cost_spec_version: str = ""
     latency_ms: dict[str, float] = Field(
         default_factory=dict, description="阶段名 -> 耗时毫秒，如 retrieve / generate"
     )
     created_at: str = Field(default="", description="ISO 8601 时间戳，由调用方填写")
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class DocStat(BaseModel):
+    """索引阶段的单份文档统计。sha256 让第三方能确认复算用的是同一批文档。"""
+
+    doc_id: str
+    pages: int = Field(description="物理页数，每千页成本的分母")
+    pages_with_text: int = Field(description="解析出正文的页数；与 pages 的差就是扫描页")
+    chunks: int = 0
+    chunk_tokens: int = 0
+    sha256: str = ""
+    bytes: int = 0
+
+
+class IndexRecord(BaseModel):
+    """一次索引的完整档案，落盘 runs/<exp>/index.json。
+
+    存在的理由是「每千页成本」这个卖点（SPEC §3.2）：Pipeline.index() 原来把 Document
+    用完即弃，页数根本没留下来。另外分阶段延迟能讲出「P2 的时间全花在 MinerU 解析上」
+    这种故事，而单一 elapsed_ms 讲不了。
+    """
+
+    pipeline: str
+    docs: list[DocStat] = Field(default_factory=list)
+    total_pages: int = 0
+    total_pages_with_text: int = 0
+    total_chunks: int = 0
+    total_chunk_tokens: int = 0
+    usage: dict[str, TokenUsage] = Field(default_factory=dict)
+    compute: dict[str, float] = Field(
+        default_factory=dict, description="非 token 计价资源，如 {'gpu_hours': 0.7}"
+    )
+    cost_rmb: float = 0.0
+    cost_billed_rmb: float = 0.0
+    cost_per_1k_pages_rmb: float = 0.0
+    latency_ms: dict[str, float] = Field(default_factory=dict)
+    cache: dict[str, int] = Field(
+        default_factory=dict, description="缓存命中统计；全命中时延迟极短，不记会看不出原因"
+    )
+    embedding_model: str = ""
+    embedding_dim: int = 0
+    skipped_docs: list[str] = Field(default_factory=list, description="加密或损坏的 PDF")
+    created_at: str = ""
+    cost_spec_version: str = ""
     meta: dict[str, Any] = Field(default_factory=dict)
 
 

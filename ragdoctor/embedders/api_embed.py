@@ -53,7 +53,7 @@ class ApiEmbedder:
                 raise ValueError(f"第 {i} 条待嵌入文本为空——上游 chunker 不应产出空块")
 
         vectors: list[list[float] | None] = [None] * len(texts)
-        usage = TokenUsage(model=self.model)
+        usage = TokenUsage(model=self.model, provider=self.provider)
         missing: list[int] = []
         for i, text in enumerate(texts):
             cached = self._cache_get(text)
@@ -84,6 +84,12 @@ class ApiEmbedder:
                 for i, vec in pairs:
                     vectors[i] = vec
                 usage.prompt_tokens += batch_usage.prompt_tokens
+                usage.cached_tokens += batch_usage.cached_tokens
+                usage.requests += batch_usage.requests
+                usage.attempts += batch_usage.attempts
+        # 部分文本命中本地缓存时，prompt_tokens 只统计了真实调用的那部分——它同时就是
+        # 计费口径。冷启动口径（全部文本都要嵌入）由 IndexRecord 的 calibration 侧处理。
+        usage.billed_prompt_tokens = usage.prompt_tokens
         filled = [v for v in vectors if v is not None]
         if len(filled) != len(vectors):  # 理论不可达：缓存与批结果必覆盖全部下标
             raise ApiError("内部错误：部分文本未获得向量")
@@ -128,7 +134,7 @@ class ApiEmbedder:
             # 成功一批就立刻落缓存：后续批次即使失败，这批的钱也没白花
             self._cache.set("embedding", self._cache_key(text), vec)
             pairs.append((orig_i, vec))
-        return pairs, usage_from_response(self.model, data)
+        return pairs, usage_from_response(self.model, data, provider=self.provider)
 
     def _cache_get(self, text: str) -> list[float] | None:
         return self._cache.get("embedding", self._cache_key(text))

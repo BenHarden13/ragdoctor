@@ -53,12 +53,15 @@ def ask(
         pipe = build_pipeline(load_pipeline(pipeline))
 
         async def _run():
-            stats = await pipe.index(docs)
+            index = await pipe.index(docs)
+            embed = index.usage["embed_docs"]
             typer.echo(
-                f"已索引 {stats['documents']} 份文档 → {stats['chunks']} 个块"
-                f"（embed 消耗 {stats['embed_usage'].prompt_tokens} token，"
-                f"{stats['elapsed_ms']:.0f}ms，缓存命中不计费）"
+                f"已索引 {len(index.docs)} 份文档 / {index.total_pages} 页 → "
+                f"{index.total_chunks} 个块（embed {embed.prompt_tokens} token，"
+                f"{index.latency_ms['total']:.0f}ms，缓存命中不计费）"
             )
+            for skipped in index.skipped_docs:
+                typer.secho(f"  跳过：{skipped}", fg=typer.colors.YELLOW, err=True)
             return await pipe.ask(question)
 
         record = asyncio.run(_run())

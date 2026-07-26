@@ -16,6 +16,7 @@ import httpx
 
 from ragdoctor.core.api import ApiError, post_json, require_api_key, usage_from_response
 from ragdoctor.core.cache import DiskCache
+from ragdoctor.core.context import render_context_blocks
 from ragdoctor.core.schema import Chunk, TokenUsage
 
 PROMPT_VERSION = "p1-answer-v2"
@@ -35,6 +36,7 @@ class DeepSeekGenerator:
         base_url: str,
         model: str,
         api_key_env: str,
+        provider: str = "",
         temperature: float = 0.0,
         max_tokens: int = 1024,
         cache_dir: str | None = None,
@@ -45,6 +47,7 @@ class DeepSeekGenerator:
             raise ValueError(f"max_tokens 必须为正数，得到 {max_tokens}")
         self.base_url = base_url.rstrip("/")
         self.model = model
+        self.provider = provider
         self.api_key_env = api_key_env
         self.temperature = temperature
         self.max_tokens = max_tokens
@@ -72,8 +75,10 @@ class DeepSeekGenerator:
         )
         cached = self._cache.get("llm", cache_key)
         if isinstance(cached, dict) and isinstance(cached.get("content"), str):
-            # 命中缓存：没有真实调用，本次消耗记 0（原始 usage 已随值存档）
-            return cached["content"], TokenUsage(model=self.model)
+            # 命中缓存：回填归档的 token 数但置 requests=0。
+            # 不能返回全 0 usage——那样重跑评测时成本表会一片 0，而「这条管线每问多少钱」
+            # 恰恰是选型要看的数字。requests=0 让 billed 口径正确地算出「本次没花钱」。
+            return cached["content"], self._cached_usage(cached.get("usage"))
         # 结构不符（缓存文件被截断/篡改）按未命中处理，与 DiskCache 的降级策略一致
 
         api_key = require_api_key(self.api_key_env)
@@ -88,22 +93,33 @@ class DeepSeekGenerator:
         content = choices[0].get("message", {}).get("content") if choices else None
         if not isinstance(content, str) or not content:
             raise ApiError(f"chat 响应缺少答案内容：{str(data)[:300]}")
-        usage = usage_from_response(self.model, data)
+        usage = usage_from_response(self.model, data, provider=self.provider)
         self._cache.set("llm", cache_key, {"content": content, "usage": usage.model_dump()})
         return content, usage
 
+    def _cached_usage(self, archived: object) -> TokenUsage:
+        """把归档的 usage 还原成「冷启动 token 数 + requests=0」。
+
+        旧缓存（M1 写入的）没有 provider/requests 字段，pydantic 会用默认值填上，
+        requests 默认就是 0，正好符合「本地缓存命中」的语义——无需迁移旧缓存。
+        """
+        base = TokenUsage(model=self.model, provider=self.provider)
+        if isinstance(archived, dict):
+            try:
+                base = TokenUsage.model_validate(archived)
+            except Exception:
+                return base  # 归档结构异常：宁可少记 token，不让评测中断
+        return base.model_copy(update={"requests": 0, "attempts": 0})
+
     def build_messages(self, question: str, contexts: list[Chunk]) -> list[dict[str, str]]:
-        """拼装 RAG 对话：system 定规则，user 带编号出处的参考资料 + 问题。"""
-        blocks = [
-            f"[{i}] 《{chunk.doc_id}》第 {_format_pages(chunk.pages)} 页：\n{chunk.text}"
-            for i, chunk in enumerate(contexts, start=1)
-        ]
-        user_content = "参考资料：\n\n" + "\n\n".join(blocks) + f"\n\n问题：{question}"
+        """拼装 RAG 对话：system 定规则，user 带编号出处的参考资料 + 问题。
+
+        资料块渲染委托给 core.context——faithfulness judge 必须评**同一份**字节。
+        """
+        user_content = (
+            "参考资料：\n\n" + render_context_blocks(contexts) + f"\n\n问题：{question}"
+        )
         return [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
         ]
-
-
-def _format_pages(pages: list[int]) -> str:
-    return "、".join(str(p) for p in pages)

@@ -15,6 +15,8 @@ from ragdoctor.cli import app
 from ragdoctor.core.api import ApiError
 from ragdoctor.core.schema import (
     Chunk,
+    DocStat,
+    IndexRecord,
     RetrievalResult,
     RetrievedChunk,
     RunRecord,
@@ -48,12 +50,17 @@ class FakePipeline:
     async def index(self, docs_dir):
         if self.error is not None:
             raise self.error
-        return {
-            "documents": 3,
-            "chunks": 11,
-            "embed_usage": TokenUsage(model="m", prompt_tokens=5255),
-            "elapsed_ms": 1327.0,
-        }
+        return IndexRecord(
+            pipeline="baseline",
+            docs=[
+                DocStat(doc_id=f"d{i}.pdf", pages=5, pages_with_text=5, chunks=4)
+                for i in range(3)
+            ],
+            total_pages=15,
+            total_chunks=11,
+            usage={"embed_docs": TokenUsage(model="m", prompt_tokens=5255, requests=1)},
+            latency_ms={"parse": 300.0, "chunk": 27.0, "embed": 900.0, "build": 100.0, "total": 1327.0},
+        )
 
     async def ask(self, question, qid="adhoc"):
         chunk = Chunk(
@@ -98,7 +105,7 @@ class TestAskOutput:
         fake_build()
         result = runner.invoke(app, ["ask", "研发费用增长多少？", "--docs", str(EXAMPLES_DIR)])
         assert result.exit_code == 0, result.output
-        assert "已索引 3 份文档 → 11 个块" in result.output
+        assert "已索引 3 份文档 / 15 页 → 11 个块" in result.output
         assert "5255 token" in result.output
         assert "同比增长 18.3%" in result.output
         # 页对齐出处：一个跨页 chunk 展开成两页

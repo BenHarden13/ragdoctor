@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -104,11 +105,31 @@ def _parse_retry_after(value: str | None) -> float | None:
         return None
 
 
-def usage_from_response(model: str, data: dict[str, Any]) -> TokenUsage:
-    """从 OpenAI 兼容响应的 usage 字段构造 TokenUsage；字段缺失按 0 计。"""
+def usage_from_response(
+    model: str, data: dict[str, Any], *, provider: str = "", attempts: int = 1
+) -> TokenUsage:
+    """从 OpenAI 兼容响应的 usage 字段构造 TokenUsage；字段缺失按 0 计。
+
+    provider 端前缀缓存命中的 token 各家字段名不同，三种都认：DeepSeek 官方用
+    prompt_cache_hit_tokens，OpenAI 兼容/百炼/SiliconFlow 用
+    prompt_tokens_details.cached_tokens。这部分 token 打折但仍要付钱，不能与本项目
+    自己的磁盘缓存（一分不付）混为一谈。
+    """
     usage = data.get("usage") or {}
+    details = usage.get("prompt_tokens_details") or {}
+    prompt = int(usage.get("prompt_tokens") or 0)
+    cached = int(usage.get("prompt_cache_hit_tokens") or details.get("cached_tokens") or 0)
+    if cached > prompt:
+        # 某家把语义写反时夹紧，否则 billable = prompt - cached 会算出负数成本
+        warnings.warn(f"cached_tokens({cached}) > prompt_tokens({prompt})，已夹紧", stacklevel=2)
+        cached = prompt
     return TokenUsage(
         model=model,
-        prompt_tokens=int(usage.get("prompt_tokens") or 0),
+        provider=provider,
+        prompt_tokens=prompt,
         completion_tokens=int(usage.get("completion_tokens") or 0),
+        cached_tokens=cached,
+        cache_write_tokens=int(details.get("cache_creation_input_tokens") or 0),
+        requests=1,
+        attempts=max(1, attempts),
     )

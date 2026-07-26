@@ -37,6 +37,7 @@ reranker: null
 generator:
   name: deepseek
   params:
+    provider: siliconflow                  # 价格表 key = provider:model
     base_url: https://api.siliconflow.cn/v1
     model: deepseek-ai/DeepSeek-V4-Flash   # 便宜基线；模型名一行就能换
     api_key_env: SILICONFLOW_API_KEY

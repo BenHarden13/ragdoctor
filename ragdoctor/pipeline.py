@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,11 +15,26 @@ from typing import Any, Callable
 from ragdoctor.chunkers.fixed_window import FixedWindowChunker
 from ragdoctor.chunkers.tokenizer import load_tokenizer
 from ragdoctor.core.config import ComponentConfig, PipelineConfig
-from ragdoctor.core.schema import Chunk, RetrievalResult, RunRecord
+from ragdoctor.core.schema import (
+    Chunk,
+    DocStat,
+    IndexRecord,
+    RetrievalResult,
+    RunRecord,
+)
 from ragdoctor.embedders.api_embed import ApiEmbedder
 from ragdoctor.generators.deepseek import PROMPT_VERSION, DeepSeekGenerator
 from ragdoctor.parsers.pymupdf import PyMuPDFParser
 from ragdoctor.retrievers.dense import DenseRetriever
+
+
+def _sha256_of(path: Path, chunk_bytes: int = 1 << 20) -> str:
+    """文件内容哈希。第三方要复算成本，必须能确认用的是同一批文档。"""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        while block := f.read(chunk_bytes):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _build_chunker(params: dict[str, Any]) -> FixedWindowChunker:
@@ -82,27 +98,87 @@ class Pipeline:
         self.generator = generator
         self.chunks: list[Chunk] = []
 
-    async def index(self, docs_dir: str | Path) -> dict[str, Any]:
-        """解析目录下全部 PDF → 切块 → 向量化 → 建索引，返回统计信息。"""
+    async def index(self, docs_dir: str | Path) -> IndexRecord:
+        """解析目录下全部 PDF → 切块 → 向量化 → 建索引，返回可落盘的索引档案。
+
+        逐份记录页数（含无正文的扫描页）是「每千页成本」的唯一数据来源（SPEC §3.2），
+        分阶段计时则是为了讲清「P2 的时间都花在 MinerU 解析上」这类结论——单一
+        总耗时讲不了这个故事。
+        """
         docs_dir = Path(docs_dir)
         pdf_paths = sorted(docs_dir.glob("*.pdf"))
         if not pdf_paths:
             raise FileNotFoundError(f"目录 {docs_dir} 下没有 PDF 文件（v1 只支持 PDF）")
+
         t0 = time.perf_counter()
         chunks: list[Chunk] = []
+        doc_stats: list[DocStat] = []
+        skipped: list[str] = []
+        parse_ms = chunk_ms = 0.0
+
         for path in pdf_paths:
-            chunks.extend(self.chunker.chunk(self.parser.parse(path)))
+            t_parse = time.perf_counter()
+            try:
+                doc = self.parser.parse(path)
+            except Exception as e:  # 加密/损坏 PDF 不该中断整轮索引
+                skipped.append(f"{path.name}: {type(e).__name__}: {e}")
+                continue
+            t_chunk = time.perf_counter()
+            parse_ms += (t_chunk - t_parse) * 1000
+            doc_chunks = self.chunker.chunk(doc)
+            chunk_ms += (time.perf_counter() - t_chunk) * 1000
+            chunks.extend(doc_chunks)
+            doc_stats.append(
+                DocStat(
+                    doc_id=doc.doc_id,
+                    pages=doc.num_pages,
+                    pages_with_text=sum(1 for p in doc.pages if p.text.strip()),
+                    chunks=len(doc_chunks),
+                    chunk_tokens=sum(c.token_count or 0 for c in doc_chunks),
+                    sha256=_sha256_of(path),
+                    bytes=path.stat().st_size,
+                )
+            )
+
         if not chunks:
-            raise ValueError(f"{len(pdf_paths)} 份 PDF 未解析出任何文本块（扫描件？P1 不支持，等 P3）")
+            raise ValueError(
+                f"{len(pdf_paths)} 份 PDF 未解析出任何文本块"
+                f"（可能是扫描件——P1 不支持，等 P3 视觉管线）"
+            )
+
+        t_embed = time.perf_counter()
         vectors, embed_usage = await self.embedder.embed_texts([c.text for c in chunks])
+        t_build = time.perf_counter()
         self.retriever.build(chunks, vectors)
+        t_end = time.perf_counter()
         self.chunks = chunks
-        return {
-            "documents": len(pdf_paths),
-            "chunks": len(chunks),
-            "embed_usage": embed_usage,
-            "elapsed_ms": (time.perf_counter() - t0) * 1000,
-        }
+
+        return IndexRecord(
+            pipeline=self.config.name,
+            docs=doc_stats,
+            total_pages=sum(d.pages for d in doc_stats),
+            total_pages_with_text=sum(d.pages_with_text for d in doc_stats),
+            total_chunks=len(chunks),
+            total_chunk_tokens=sum(c.token_count or 0 for c in chunks),
+            usage={"embed_docs": embed_usage},
+            latency_ms={
+                "parse": parse_ms,
+                "chunk": chunk_ms,
+                "embed": (t_build - t_embed) * 1000,
+                "build": (t_end - t_build) * 1000,
+                "total": (t_end - t0) * 1000,
+            },
+            cache={
+                "embed_texts_total": len(chunks),
+                # requests 是真实 API 调用批数：全命中本地缓存时为 0，否则索引看起来
+                # 会像「解析 1000 页只用了 0.3 秒」而找不出原因
+                "embed_requests": embed_usage.requests,
+            },
+            embedding_model=getattr(self.embedder, "model", ""),
+            embedding_dim=len(vectors[0]) if vectors else 0,
+            skipped_docs=skipped,
+            created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
 
     async def ask(self, question: str, qid: str = "adhoc") -> RunRecord:
         """单条问答：查询向量化 → 检索 → 生成，逐阶段记录 usage 与延迟。"""

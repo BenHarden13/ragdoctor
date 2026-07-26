@@ -115,9 +115,16 @@ class TestEndToEndOffline:
             record = await pipe.ask("2024 年研发费用同比增长多少？", qid="q001")
             return stats, record
 
-        stats, record = asyncio.run(run())
-        assert stats["documents"] == 3
-        assert stats["chunks"] >= 3
+        index, record = asyncio.run(run())
+        assert len(index.docs) == 3
+        assert index.total_chunks >= 3
+        # 页数是「每千页成本」的分母，必须从 Document 上留下来而不是切完块就丢
+        assert index.total_pages == sum(d.pages for d in index.docs) > 0
+        assert index.total_pages_with_text <= index.total_pages
+        assert set(index.latency_ms) == {"parse", "chunk", "embed", "build", "total"}
+        assert index.embedding_dim > 0
+        assert all(d.sha256 for d in index.docs)
+        assert index.model_dump_json()  # 必须能直接序列化落盘
         assert record.qid == "q001" and record.pipeline == "t"
         assert record.answer.startswith("假答案")
         assert 1 <= len(record.retrieval.hits) <= 4

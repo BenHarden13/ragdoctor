@@ -1,16 +1,188 @@
-# API 价格表（人民币元 / 百万 token）。M2 成本统计据此计算。
-# 注意：SiliconFlow 托管模型的价格是占位初值（按官方 API 同档估计），
-# 接入真实计费前（M2）必须对照 SiliconFlow 价格页逐条核对更新。
+# API 价格表 v2。key = provider:model，单位固定「人民币元 / 百万 token」。
+#
+# 三条口径（改这个文件前先读 docs/M2-eval-design.md §10）：
+# 1. key 必须带 provider 前缀：同名模型不同托管方价差可达 4 倍（DeepSeek-V4-Pro 官方 ¥3/¥6，
+#    SiliconFlow ¥12/¥24），裸模型名会给出差 4 倍的成本结论。
+# 2. 不做汇率折算：DeepSeek 官方 flash 的隐含汇率 1/0.14=7.14、pro 3/0.435=6.90 —— 官方是
+#    两种货币分别定价，用汇率换算等于自己编价格。
+# 3. 阶梯不是累进税：单价按单次请求的输入 token 总量选一档，该档单价适用于该请求全部 token。
+#    K 是十进制（K=1,000，M=1,000,000），128K = 128000。
+#
+# 价格随时会变：跑评测时用 eval.cost.snapshot_prices 把本文件归档进 runs/<exp>/，
+# 之后 `ragdoctor recost` 才能解释「这份报告是按哪天的价算的」。
+version: 2
+currency: CNY
+unit: per_mtok
+fetched_at: "2026-07-26"
+
 models:
-  deepseek-ai/DeepSeek-V4-Flash:       # SiliconFlow 托管，占位价 = 官方同型号
-    input_per_mtok_rmb: 1.0
-    output_per_mtok_rmb: 2.0
-  deepseek-v4-flash:                   # DeepSeek 官方 API（2026-07 价格页，缓存未命中档）
-    input_per_mtok_rmb: 1.0
-    output_per_mtok_rmb: 2.0
-  BAAI/bge-m3:
-    input_per_mtok_rmb: 0.0            # SiliconFlow 上 bge-m3 目前免费
-    output_per_mtok_rmb: 0.0
-  BAAI/bge-reranker-v2-m3:
-    input_per_mtok_rmb: 0.0
-    output_per_mtok_rmb: 0.0
+  # ---------- SiliconFlow（价格页有独立的「缓存命中」列） ----------
+  "siliconflow:deepseek-ai/DeepSeek-V4-Flash":     # P1/P2 baseline 生成模型
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    tiers:
+      - max_input_tokens: null
+        input_per_mtok_rmb: 1.00
+        output_per_mtok_rmb: 2.00
+        cache_hit_input_per_mtok_rmb: 0.02
+
+  "siliconflow:deepseek-ai/DeepSeek-V4-Pro":
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    note: 同款模型官方价 ¥3/¥6，此处 4 倍——价格表 key 必须带 provider 的直接证据
+    tiers:
+      - max_input_tokens: null
+        input_per_mtok_rmb: 12.00
+        output_per_mtok_rmb: 24.00
+        cache_hit_input_per_mtok_rmb: 0.10
+
+  "siliconflow:Qwen/Qwen3.5-397B-A17B":            # judge（configs/judge.yaml 默认）
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    tiers:
+      - {max_input_tokens: 128000, input_per_mtok_rmb: 1.20, output_per_mtok_rmb: 7.20}
+      - {max_input_tokens: null, input_per_mtok_rmb: 3.00, output_per_mtok_rmb: 18.00}
+
+  "siliconflow:Qwen/Qwen3.5-122B-A10B":            # judge 降本备选
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.80, output_per_mtok_rmb: 6.40}
+
+  "siliconflow:Qwen/Qwen3.6-35B-A3B":
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 1.80, output_per_mtok_rmb: 10.80}
+
+  "siliconflow:BAAI/bge-m3":                       # P1 embedding：免费档
+    provider: siliconflow
+    billing: token
+    free: true                                     # 与单价 0.0 语义不同：这是厂商声明的免费
+    paid_equivalent: "siliconflow:Pro/BAAI/bge-m3" # 影子成本按同底模、同 provider 的付费同款折算
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    note: 免费档带 RPM/TPM 限流，延迟会被 429 退避污染，报告需单独标注
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.0, output_per_mtok_rmb: 0.0}
+
+  "siliconflow:BAAI/bge-reranker-v2-m3":           # M3 rerank：免费档
+    provider: siliconflow
+    billing: token
+    free: true
+    paid_equivalent: "siliconflow:Pro/BAAI/bge-reranker-v2-m3"
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.0, output_per_mtok_rmb: 0.0}
+
+  "siliconflow:Pro/BAAI/bge-m3":                   # 免费档的付费同款，只用于影子成本
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.07, output_per_mtok_rmb: 0.0}
+
+  "siliconflow:Pro/BAAI/bge-reranker-v2-m3":
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-07-26"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.07, output_per_mtok_rmb: 0.0}
+
+  # ---------- DeepSeek 官方（中文页人民币定价，与英文页美元是两套价，不做换算） ----------
+  "deepseek:deepseek-v4-flash":
+    provider: deepseek
+    billing: token
+    source_url: https://api-docs.deepseek.com/quick_start/pricing
+    effective_from: "2026-07-26"
+    context_window_tokens: 1000000
+    max_output_tokens: 384000
+    note: 旧别名 deepseek-chat / deepseek-reasoner 已于 2026-07-24 弃用
+    tiers:
+      - max_input_tokens: null
+        input_per_mtok_rmb: 1.00
+        output_per_mtok_rmb: 2.00
+        cache_hit_input_per_mtok_rmb: 0.02
+
+  "deepseek:deepseek-v4-pro":
+    provider: deepseek
+    billing: token
+    source_url: https://api-docs.deepseek.com/quick_start/pricing
+    effective_from: "2026-07-26"
+    context_window_tokens: 1000000
+    max_output_tokens: 384000
+    tiers:
+      - max_input_tokens: null
+        input_per_mtok_rmb: 3.00
+        output_per_mtok_rmb: 6.00
+        cache_hit_input_per_mtok_rmb: 0.025
+
+  # ---------- 阿里云百炼（价格页 2026-07-25 更新；Batch 半价与缓存折扣互斥，v1 不建模 Batch） ----------
+  "bailian:qwen3.7-max":
+    provider: bailian
+    billing: token
+    source_url: https://help.aliyun.com/zh/model-studio/models
+    effective_from: "2026-07-25"
+    discount: 0.5                                  # 限时 5 折：与原价分开存，活动结束改一个字段
+    discount_until: "2026-08-31"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 12.0, output_per_mtok_rmb: 36.0}
+
+  "bailian:qwen3.7-plus":
+    provider: bailian
+    billing: token
+    source_url: https://help.aliyun.com/zh/model-studio/models
+    effective_from: "2026-07-25"
+    discount: 0.8
+    discount_until: "2026-08-31"
+    context_window_tokens: 1000000
+    tiers:
+      - max_input_tokens: 256000
+        input_per_mtok_rmb: 2.0
+        output_per_mtok_rmb: 8.0
+        cache_hit_multiplier: 0.20                 # 隐式缓存无法关闭，命中按输入单价 20%（最少 256 token）
+        cache_write_multiplier: 1.25               # 显式缓存创建按 125%：只创建不命中就是净亏损
+      - {max_input_tokens: 1000000, input_per_mtok_rmb: 6.0, output_per_mtok_rmb: 24.0}
+
+  "bailian:qwen3.7-flash":
+    provider: bailian
+    billing: token
+    source_url: https://help.aliyun.com/zh/model-studio/models
+    effective_from: "2026-07-25"
+    context_window_tokens: 1000000
+    tiers:
+      - {max_input_tokens: 32000, input_per_mtok_rmb: 0.2, output_per_mtok_rmb: 0.8}
+      - {max_input_tokens: 256000, input_per_mtok_rmb: 0.6, output_per_mtok_rmb: 2.4}
+      - {max_input_tokens: 1000000, input_per_mtok_rmb: 1.2, output_per_mtok_rmb: 4.8}
+
+  "bailian:text-embedding-v4":
+    provider: bailian
+    billing: token
+    source_url: https://help.aliyun.com/zh/model-studio/models
+    effective_from: "2026-07-25"
+    note: 另有 100 万 token / 90 天免费额度；额度型免费是账户级状态，评测工具无从得知已用多少，v1 不建模
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.5, output_per_mtok_rmb: 0.0}
+
+  # ---------- 本地 GPU（P3 视觉管线：成本不是 token 而是卡时） ----------
+  "local:colqwen2":
+    provider: local
+    billing: hour
+    hourly_rmb: null                               # 故意留空：用户按自己的卡型/地域填并注明抓取日期
+    note: >-
+      GPU 现货价按卡型/地域/时段浮动，硬编码一个数比留空更有害；留 null 会让成本那格显示 "?"，
+      填 0.0 则会让报告宣称「P3 不要钱」。卡时按墙钟计（按小时租卡的账单口径就是墙钟占用），
+      权重下载与环境安装的卡时记 setup_gpu_hours，不进索引成本。
