@@ -11,6 +11,7 @@ chunker:
   params:
     chunk_size: 512      # 每块 token 数
     overlap: 64          # 相邻块重叠 token 数（滑窗步长 = chunk_size - overlap）
+    tokenizer: BAAI/bge-m3   # token 计数口径 = embedding 模型自己的 tokenizer
 
 embedder:
   name: api_embed
