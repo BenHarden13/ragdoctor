@@ -22,7 +22,8 @@ class TestLoadBaseline:
         assert cfg.retriever.name == "dense"
         assert cfg.reranker is None
         assert cfg.generator.name == "deepseek"
-        assert cfg.generator.params["model"] == "deepseek-chat"
+        # 官方别名 deepseek-chat 已于 2026-07-24 弃用，默认走 SiliconFlow 托管的 V4-Flash
+        assert cfg.generator.params["model"] == "deepseek-ai/DeepSeek-V4-Flash"
 
     def test_api_keys_not_in_yaml(self):
         """安全约束：配置里只能有环境变量名，不能有 key 本体。"""
@@ -77,7 +78,9 @@ class TestValidation:
 
 class TestPrices:
     def test_builtin_prices_cover_p1_models(self):
+        """价格表必须覆盖 baseline 配置实际引用的生成模型。"""
         prices = load_prices()
-        assert "deepseek-chat" in prices.models
+        generator_model = load_pipeline("baseline").generator.params["model"]
+        assert generator_model in prices.models
         assert "BAAI/bge-m3" in prices.models
-        assert prices.models["deepseek-chat"].input_per_mtok_rmb > 0
+        assert prices.models[generator_model].input_per_mtok_rmb > 0

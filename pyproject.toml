@@ -5,7 +5,9 @@ description = "面向中文复杂文档的 RAG 评测基准与管线选型系统
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "faiss-cpu>=1.14.3",
     "httpx>=0.28.1",
+    "numpy>=2.4.6",
     "pydantic>=2.7",
     "pymupdf>=1.28.0",
     "pyyaml>=6.0",

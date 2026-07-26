@@ -67,6 +67,8 @@ ragdoctor ask --docs ./docs --pipeline strong "2024 年公司研发费用同比�
 | P2 `strong` | MinerU（保留表格结构的 Markdown） | 按标题层级切块 | bge-m3 + BM25 混合，RRF 融合 | bge-reranker-v2-m3 | DeepSeek-V3 |
 | P3 `visual` | 不解析，整页渲染成图 | 以页为单位 | ColQwen2 页面向量检索 | 无 | Qwen2.5-VL 看图回答 |
 
+> 选型变更记录（2026-07，实现时）：DeepSeek 官方已把 `deepseek-chat` / `deepseek-reasoner` 别名于 2026-07-24 弃用，当前在售为 deepseek-v4-flash / v4-pro。上表中 P1/P2 的「DeepSeek-V3」实际落地为 **DeepSeek-V4-Flash**（默认走 SiliconFlow 托管，与 embedding 共用一个 key；切官方 API 改 `baseline.yaml` 三行）。§3.4 的 judge 侧同理，M2 接入时以当时在售模型为准。
+
 - 三条管线正好构成故事线：**「便宜基线 vs 重解析 vs 视觉派，中文复杂文档上谁赢、在哪种文档上赢」**。
 - v2 候选（写在 README 的 roadmap 里就行）：RAGFlow(DeepDoc) 作为外部管线接入、GraphRAG-lite、父子块检索、query 改写。
 

@@ -1,7 +1,7 @@
 # P1 baseline（SPEC §2）：PyMuPDF 纯文本 → 固定 512 token 滑窗 → bge-m3 向量
-# top-k → 无 rerank → DeepSeek-V3。便宜基线，其余管线与它对比。
+# top-k → 无 rerank → DeepSeek 生成。便宜基线，其余管线与它对比。
 name: baseline
-description: PyMuPDF 纯文本解析 + 固定滑窗切块 + bge-m3 稠密检索 + DeepSeek-V3 生成
+description: PyMuPDF 纯文本解析 + 固定滑窗切块 + bge-m3 稠密检索 + DeepSeek-V4-Flash 生成
 
 parser:
   name: pymupdf
@@ -30,11 +30,15 @@ retriever:
 
 reranker: null
 
+# 生成默认走 SiliconFlow 托管的 DeepSeek（与 embedding 共用一个 key，开箱即用）。
+# 切 DeepSeek 官方 API 改三行：base_url: https://api.deepseek.com/v1、
+# model: deepseek-v4-flash、api_key_env: DEEPSEEK_API_KEY。
+# 注意：官方旧别名 deepseek-chat / deepseek-reasoner 已于 2026-07-24 弃用。
 generator:
   name: deepseek
   params:
-    base_url: https://api.deepseek.com/v1
-    model: deepseek-chat               # DeepSeek-V3，模型名一行就能换
-    api_key_env: DEEPSEEK_API_KEY
+    base_url: https://api.siliconflow.cn/v1
+    model: deepseek-ai/DeepSeek-V4-Flash   # 便宜基线；模型名一行就能换
+    api_key_env: SILICONFLOW_API_KEY
     temperature: 0.0
     max_tokens: 1024

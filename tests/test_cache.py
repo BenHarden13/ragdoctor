@@ -1,6 +1,8 @@
-"""core/cache 测试：key 确定性、往返、持久化、namespace 隔离。"""
+"""core/cache 测试：key 确定性、往返、持久化、namespace 隔离、缓存根解析。"""
 
-from ragdoctor.core.cache import DiskCache
+import pytest
+
+from ragdoctor.core.cache import DEFAULT_CACHE_DIR, DiskCache, resolve_cache_dir
 
 
 class TestMakeKey:
@@ -64,3 +66,31 @@ class TestGetSet:
         cache.set("llm", key, "好值")
         cache._path("llm", key).write_text("{broken", encoding="utf-8")
         assert cache.get("llm", key) is None
+
+
+class TestResolveCacheDir:
+    def test_default_when_unset(self, monkeypatch):
+        monkeypatch.delenv("RAGDOCTOR_CACHE_DIR", raising=False)
+        assert resolve_cache_dir() == DEFAULT_CACHE_DIR
+
+    def test_env_override(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("RAGDOCTOR_CACHE_DIR", str(tmp_path / "shared"))
+        assert resolve_cache_dir() == str(tmp_path / "shared")
+
+    def test_blank_falls_back_to_default(self, monkeypatch):
+        monkeypatch.setenv("RAGDOCTOR_CACHE_DIR", "   ")
+        assert resolve_cache_dir() == DEFAULT_CACHE_DIR
+
+    @pytest.mark.parametrize(
+        "unc", ["//attacker.tld/share/rag", r"\\attacker.tld\share\rag", r"\\?\UNC\host\share"]
+    )
+    def test_unc_path_rejected_with_warning(self, monkeypatch, unc):
+        """这个变量可以来自别人给的 .env：指向远程共享会让每次缓存读写发起
+        SMB 连接（隐式 NTLM 认证被中继），缓存里的答案原文也一并送出去。"""
+        monkeypatch.setenv("RAGDOCTOR_CACHE_DIR", unc)
+        with pytest.warns(UserWarning, match="网络共享"):
+            assert resolve_cache_dir() == DEFAULT_CACHE_DIR
+
+    def test_disk_cache_root_follows_env(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("RAGDOCTOR_CACHE_DIR", str(tmp_path / "shared"))
+        assert DiskCache().root == tmp_path / "shared"

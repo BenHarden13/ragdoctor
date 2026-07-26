@@ -17,17 +17,43 @@ import hashlib
 import json
 import os
 import tempfile
+import warnings
 from pathlib import Path
 from typing import Any
 
 DEFAULT_CACHE_DIR = ".ragdoctor_cache"
 
 
+def resolve_cache_dir() -> str:
+    """缓存根目录：RAGDOCTOR_CACHE_DIR 优先，否则用工作目录下的默认名。
+
+    运行时求值而非模块级常量——CLI 先加载 .env 再构建组件，写在 .env 里的
+    RAGDOCTOR_CACHE_DIR 也要生效。默认值相对当前工作目录，意味着换目录运行
+    会另起一份缓存（重跑得重新花钱）；要固定一处共享缓存就设这个环境变量。
+
+    拒绝 UNC 路径（``\\\\host\\share`` / ``//host/share``）：这个变量可以来自
+    当前目录的 .env，而 .env 可能是别人给的（见 core.env 的安全边界）。指向
+    远程共享会让每次缓存读写都发起 SMB 连接——隐式 NTLM 认证被中继，缓存里
+    的答案原文也一并送到对面；读侧还能被投喂伪造的 tokenizer 资产。
+    """
+    override = os.environ.get("RAGDOCTOR_CACHE_DIR", "").strip()
+    if not override:
+        return DEFAULT_CACHE_DIR
+    if override.startswith(("\\\\", "//")) or override.replace("\\", "/").startswith("//"):
+        warnings.warn(
+            f"RAGDOCTOR_CACHE_DIR 指向网络共享（{override}），已忽略并改用 {DEFAULT_CACHE_DIR}。"
+            "缓存目录必须是本地路径。",
+            stacklevel=2,
+        )
+        return DEFAULT_CACHE_DIR
+    return override
+
+
 class DiskCache:
     """按 namespace 分区的 JSON 磁盘缓存。值必须可 JSON 序列化。"""
 
-    def __init__(self, root: str | Path = DEFAULT_CACHE_DIR) -> None:
-        self.root = Path(root)
+    def __init__(self, root: str | Path | None = None) -> None:
+        self.root = Path(root) if root else Path(resolve_cache_dir())
 
     @staticmethod
     def make_key(payload: Any) -> str:
