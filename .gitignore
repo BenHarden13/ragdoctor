@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ragdoctor_cache/
+.env
+runs/
+dist/
+*.egg-info/

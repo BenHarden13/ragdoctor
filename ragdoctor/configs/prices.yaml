@@ -1,0 +1,12 @@
+# API 价格表（人民币元 / 百万 token）。M2 成本统计据此计算。
+# 注意：以下为占位初值，接入真实计费前（M2）必须对照官网价格页逐条核对更新。
+models:
+  deepseek-chat:
+    input_per_mtok_rmb: 2.0
+    output_per_mtok_rmb: 8.0
+  BAAI/bge-m3:
+    input_per_mtok_rmb: 0.0        # SiliconFlow 上 bge-m3 目前免费
+    output_per_mtok_rmb: 0.0
+  BAAI/bge-reranker-v2-m3:
+    input_per_mtok_rmb: 0.0
+    output_per_mtok_rmb: 0.0

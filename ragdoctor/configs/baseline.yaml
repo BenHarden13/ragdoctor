@@ -1,0 +1,39 @@
+# P1 baseline（SPEC §2）：PyMuPDF 纯文本 → 固定 512 token 滑窗 → bge-m3 向量
+# top-k → 无 rerank → DeepSeek-V3。便宜基线，其余管线与它对比。
+name: baseline
+description: PyMuPDF 纯文本解析 + 固定滑窗切块 + bge-m3 稠密检索 + DeepSeek-V3 生成
+
+parser:
+  name: pymupdf
+
+chunker:
+  name: fixed_window
+  params:
+    chunk_size: 512      # 每块 token 数
+    overlap: 64          # 相邻块重叠 token 数（滑窗步长 = chunk_size - overlap）
+
+embedder:
+  name: api_embed
+  params:
+    provider: siliconflow
+    base_url: https://api.siliconflow.cn/v1
+    model: BAAI/bge-m3
+    api_key_env: SILICONFLOW_API_KEY   # 只写环境变量名，key 不进配置
+    batch_size: 32
+    concurrency: 8
+
+retriever:
+  name: dense
+  params:
+    top_k: 10
+
+reranker: null
+
+generator:
+  name: deepseek
+  params:
+    base_url: https://api.deepseek.com/v1
+    model: deepseek-chat               # DeepSeek-V3，模型名一行就能换
+    api_key_env: DEEPSEEK_API_KEY
+    temperature: 0.0
+    max_tokens: 1024
