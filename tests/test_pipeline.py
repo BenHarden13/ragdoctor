@@ -116,7 +116,7 @@ class TestEndToEndOffline:
             return stats, record
 
         index, record = asyncio.run(run())
-        assert len(index.docs) == 3
+        assert len(index.docs) == 5
         assert index.total_chunks >= 3
         # 页数是「每千页成本」的分母，必须从 Document 上留下来而不是切完块就丢
         assert index.total_pages == sum(d.pages for d in index.docs) > 0

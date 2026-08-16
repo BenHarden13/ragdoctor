@@ -112,18 +112,24 @@ class TestEndToEnd:
             assert (out / name).is_file(), f"缺少 {name}"
 
         records = [json.loads(l) for l in (out / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
-        assert len(records) == 6 and all(r["error"] is None for r in records)
-        assert summary.n_done == {"t": 6} and summary.n_errors == {"t": 0}
+        assert len(records) == 8 and all(r["error"] is None for r in records)
+        assert summary.n_done == {"t": 8} and summary.n_errors == {"t": 0}
         assert summary.judged and summary.faithfulness
 
         verdicts = [json.loads(l) for l in (out / "judge.jsonl").read_text(encoding="utf-8").splitlines()]
-        assert len(verdicts) == 6 and all(v["label"] == "CORRECT" for v in verdicts)
+        assert len(verdicts) == 8 and all(v["label"] == "CORRECT" for v in verdicts)
         faith_results = [json.loads(l) for l in (out / "faithfulness.jsonl").read_text(encoding="utf-8").splitlines()]
         assert all(r["status"] == "ok" and r["score"] == 1.0 for r in faith_results)
 
         summary_json = json.loads((out / "summary.json").read_text(encoding="utf-8"))
         buckets = {(b["pipeline"], b["bucket"]) for b in summary_json["buckets"]}
-        assert ("t", "总体") in buckets and ("t", "text") in buckets and ("t", "table") in buckets
+        # 四类桶 + 总体都有数据（扫描/公式样例 PDF 的意义所在）
+        assert {"总体", "text", "table", "scan", "formula"} <= {b for _, b in buckets}
+        # 扫描题：evidence 页不在任何 chunk 里 → 检索分全 0 但保留在 n_scored（Z11）
+        scan_bucket = next(b for b in summary_json["buckets"] if b["bucket"] == "scan")
+        assert scan_bucket["n_scored"] == 1
+        assert scan_bucket["retrieval"]["ndcg@10"]["mean"] == 0.0
+        assert scan_bucket["failure"]["parse_loss"] is not None  # 归因到解析层
         # 失败三分解恒等式在聚合层仍然成立：1 − 正确率 == parse_loss + rank_loss + prl
         for b in summary_json["buckets"]:
             failure = b["failure"]
@@ -182,13 +188,13 @@ class TestFailureIsolation:
         pipe = offline_pipeline(tmp_path, generator_handler=gen_handler)
         summary = _run(pipe, tmp_path, judge=judge, faithfulness=None)
 
-        assert summary.n_done == {"t": 5} and summary.n_errors == {"t": 1}
+        assert summary.n_done == {"t": 7} and summary.n_errors == {"t": 1}
         records = [json.loads(l) for l in (tmp_path / "exp1" / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
         failed = [r for r in records if r["error"]]
         assert len(failed) == 1 and failed[0]["qid"] == "q003" and "ApiError" in failed[0]["error"]
         # 失败题不产生检索分，也不进 judge
         scores = (tmp_path / "exp1" / "retrieval_scores.jsonl").read_text(encoding="utf-8").splitlines()
-        assert len(scores) == 5
+        assert len(scores) == 7
 
 
 class TestResume:
@@ -219,8 +225,8 @@ class TestResume:
             )
         )
         lines = (tmp_path / "exp" / "runs.jsonl").read_text(encoding="utf-8").splitlines()
-        assert len(lines) == 6
-        assert summary.n_done == {"t": 6}
+        assert len(lines) == 8
+        assert summary.n_done == {"t": 8}
 
     def test_resume_refuses_when_qa_changed(self, tmp_path):
         role = _role_handler()
@@ -251,7 +257,7 @@ class TestResume:
         # --force 语义重跑：旧目录整体作废，runs.jsonl 只剩新一轮的记录
         _run(pipe, tmp_path, force=True)
         lines = (tmp_path / "exp1" / "runs.jsonl").read_text(encoding="utf-8").splitlines()
-        assert len(lines) == 6
+        assert len(lines) == 8
 
 
 class TestGoldValidation:

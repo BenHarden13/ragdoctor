@@ -4,3 +4,5 @@
 {"qid": "q004", "question": "专精特新中小企业实施智能化改造项目，单户补贴最高多少？", "reference_answer": "按设备与软件投入的 20% 补贴，单户最高不超过 200 万元", "evidence": [{"doc": "sample_policy.pdf", "page": 2}], "meta": {"type": "text", "synthetic": false}}
 {"qid": "q005", "question": "2025 年度专精特新补贴的申报窗口是什么时间？", "reference_answer": "2025 年 7 月 1 日至 2025 年 9 月 30 日", "evidence": [{"doc": "sample_policy.pdf", "page": 3}], "meta": {"type": "text", "synthetic": false}}
 {"qid": "q006", "question": "StreamCore 单节点吞吐量和 P99 查询延迟分别是多少？", "reference_answer": "单节点吞吐 12,000 QPS，P99 查询延迟 45ms", "evidence": [{"doc": "sample_tech_manual.pdf", "page": 3}], "meta": {"type": "text", "synthetic": false}}
+{"qid": "q007", "question": "华星智能外观检测线 3 号机的设备出厂编号是多少？", "reference_answer": "出厂编号 SN-2087-0416", "evidence": [{"doc": "sample_scan.pdf", "page": 3}], "meta": {"type": "scan", "synthetic": false}}
+{"qid": "q008", "question": "华星智能缺陷检测模型中，衰减系数公式使用的工作波长 λ 是多少纳米？", "reference_answer": "λ = 532 nm（绿光波段）", "evidence": [{"doc": "sample_formula.pdf", "page": 2}], "meta": {"type": "formula", "synthetic": false}}

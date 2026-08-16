@@ -104,8 +104,8 @@ class TestRendering:
         assert "RAGDoctor 分域体检报告" in out
         assert "nDCG@10" in out and "Page-Recall@5" in out
         assert "正确率" in out and "元/题" in out
-        # 桶做列：域标签 + 总体列必须同屏
-        assert "纯文本" in out and "总体" in out
+        # 桶做列：四域标签 + 总体列必须同屏（扫描/公式列来自新增样例 PDF）
+        assert "纯文本" in out and "扫描件" in out and "公式" in out and "总体" in out
         assert "【结论】" in out
         # 溯源行：judge 模型 + 价格表日期 + 口径版本
         assert "judge=judge-m" in out
@@ -172,7 +172,7 @@ class TestHtmlReport:
         assert "逐题下钻" in html and "Recall@k" in html
         assert "judge=undef" not in html and "judge-m" in html
         # 12 条记录（2 管线 × 6 题）全部在下钻表里
-        assert html.count("<details") == 12
+        assert html.count("<details") == 16
         # 无外部资源：双击打开不能依赖网络
         assert 'src="http' not in html and "href=\"http" not in html
         # SVG 折线存在
@@ -192,4 +192,4 @@ class TestHtmlReport:
 
         html = render_html(tmp_path / "exp")
         assert "judge" in html  # 溯源区如实显示，但下钻判定列是 —
-        assert html.count("<details") == 6
+        assert html.count("<details") == 8

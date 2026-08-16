@@ -110,11 +110,13 @@ class TestRunCommand:
              "--out", str(out), "--no-judge"],
         )
         assert result.exit_code == 0, result.output
-        assert "成功 6/6" in result.output
+        assert "成功 8/8" in result.output
         for name in ("manifest.json", "runs.jsonl", "summary.json", "prices.snapshot.yaml"):
             assert (out / name).is_file(), name
         records = [json.loads(l) for l in (out / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
-        assert len(records) == 6 and records[0]["meta"]["qa_type"] in ("text", "table")
+        assert len(records) == 8 and records[0]["meta"]["qa_type"] in ("text", "table")
+        qa_types = {r["meta"]["qa_type"] for r in records}
+        assert {"text", "table", "scan", "formula"} <= qa_types  # 四类桶都进档
 
     def test_run_judge_same_model_as_generator_rejected(self, tmp_path, monkeypatch, offline_prices):
         """J12 机器校验：judge 与生成模型同名必须在开跑前拦下，而不是靠人记得。"""
@@ -220,3 +222,96 @@ class TestGenqaCommand:
         assert len(lines) == 2  # 第二轮合并了第一轮的题
         assert fake_genqa["existing_qids"] == ["annual-report-p0001-01"]
         assert "新增 1 题（原有 1 题）" in second.output
+
+
+class TestAgreeCommand:
+    """SPEC §3.4 的一致率工作流：--out 导出屏蔽 judge 的分层样本，--annotations 回填出报告。"""
+
+    @pytest.fixture()
+    def judged_run(self, tmp_path, monkeypatch, offline_prices):
+        """--no-judge 跑一轮，再手工补一份 judge.jsonl（CORRECT×5 + PARTIAL×1 + INCORRECT×2）。"""
+        monkeypatch.setattr("ragdoctor.pipeline.build_pipeline", lambda config: FakePipeline2())
+        out = tmp_path / "exp"
+        assert runner.invoke(
+            app, ["run", "--docs", str(EXAMPLES_DIR), "--qa", str(QA_PATH),
+                  "--out", str(out), "--no-judge"]
+        ).exit_code == 0
+        labels = {
+            "q001": "CORRECT", "q002": "CORRECT", "q003": "CORRECT",
+            "q004": "PARTIAL", "q005": "CORRECT", "q006": "INCORRECT",
+            "q007": "INCORRECT", "q008": "CORRECT",
+        }
+        lines = []
+        for qid, label in labels.items():
+            lines.append(json.dumps({
+                "qid": qid, "pipeline": "baseline", "label": label,
+                "score": {"CORRECT": 2, "PARTIAL": 1, "INCORRECT": 0}[label],
+                "reason": "测试用", "missing_points": [], "judge_model": "judge-m",
+            }, ensure_ascii=False))
+        (out / "judge.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return out
+
+    def test_export_hides_judge_output(self, judged_run, tmp_path):
+        out = tmp_path / "annotations.jsonl"
+        result = runner.invoke(app, ["agree", str(judged_run), "--sample", "6", "--out", str(out)])
+        assert result.exit_code == 0, result.output
+        rows = [json.loads(l) for l in out.read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 6
+        for row in rows:
+            assert set(row) == {"qid", "pipeline", "question", "reference_answer", "answer", "human_label"}
+            assert row["human_label"] == ""
+        text = out.read_text(encoding="utf-8")
+        assert "reason" not in text and "judge" not in text.lower()  # 屏蔽锚定源
+        assert "分层抽样" in result.output or "已导出" in result.output
+
+    def test_report_mode_computes_kappa(self, judged_run, tmp_path):
+        annotations = tmp_path / "annotations.jsonl"
+        result = runner.invoke(app, ["agree", str(judged_run), "--sample", "8", "--out", str(annotations)])
+        assert result.exit_code == 0
+        rows = [json.loads(l) for l in annotations.read_text(encoding="utf-8").splitlines()]
+        # 人工标注：6 条与 judge 一致，2 条相邻档分歧（PARTIAL↔CORRECT）
+        by_qid = {r["qid"]: r for r in rows}
+        by_qid["q004"]["human_label"] = "CORRECT"      # judge=PARTIAL，相邻分歧
+        by_qid["q006"]["human_label"] = "PARTIAL"      # judge=INCORRECT，相邻分歧
+        judge_map = {
+            "q001": "CORRECT", "q002": "CORRECT", "q003": "CORRECT", "q004": "PARTIAL",
+            "q005": "CORRECT", "q006": "INCORRECT", "q007": "INCORRECT", "q008": "CORRECT",
+        }
+        for row in rows:
+            row["human_label"] = row["human_label"] or judge_map[row["qid"]]
+        annotations.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8"
+        )
+
+        result = runner.invoke(app, ["agree", str(judged_run), "--annotations", str(annotations)])
+        assert result.exit_code == 0, result.output
+        assert "accuracy = 0.7500" in result.output
+        assert "quadratic" in result.output and "linear" in result.output
+        assert "bootstrap 95% CI" in result.output
+        assert "分层样本" in result.output  # 样本量告警必须出现
+
+    def test_unfilled_labels_are_skipped_not_guessed(self, judged_run, tmp_path):
+        annotations = tmp_path / "annotations.jsonl"
+        runner.invoke(app, ["agree", str(judged_run), "--sample", "4", "--out", str(annotations)])
+        rows = [json.loads(l) for l in annotations.read_text(encoding="utf-8").splitlines()]
+        rows[0]["human_label"] = "CORRECT"  # 只标 1 条
+        annotations.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8"
+        )
+        result = runner.invoke(app, ["agree", str(judged_run), "--annotations", str(annotations)])
+        assert result.exit_code == 1
+        assert "有效标注不足" in result.output
+
+    def test_requires_exactly_one_mode(self, judged_run, tmp_path):
+        result = runner.invoke(app, ["agree", str(judged_run)])
+        assert result.exit_code == 1
+        assert "二选一" in result.output
+
+    def test_missing_judge_file_friendly(self, tmp_path, monkeypatch, offline_prices):
+        monkeypatch.setattr("ragdoctor.pipeline.build_pipeline", lambda config: FakePipeline2())
+        out = tmp_path / "exp"
+        runner.invoke(app, ["run", "--docs", str(EXAMPLES_DIR), "--qa", str(QA_PATH),
+                            "--out", str(out), "--no-judge"])
+        result = runner.invoke(app, ["agree", str(out), "--out", str(tmp_path / "a.jsonl")])
+        assert result.exit_code == 1
+        assert "judge" in result.output

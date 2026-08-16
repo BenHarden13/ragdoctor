@@ -60,7 +60,7 @@ uv run pytest        # 561 项测试全部离线，不需要任何 API key
 SILICONFLOW_API_KEY=sk-你的key
 ```
 
-先拿自带的 3 个示例 PDF 试一条问答：
+先拿自带的 5 个示例 PDF（3 个文本档 + 1 个扫描件样例 + 1 个公式页样例——四类分域桶都有数据来源）试一条问答：
 
 ```bash
 uv run ragdoctor ask "2024 年公司研发费用同比增长多少？" --docs examples
@@ -85,12 +85,20 @@ uv run ragdoctor run --docs ./docs --qa qa.jsonl --pipelines baseline --out runs
 uv run ragdoctor report runs/exp1
 ```
 
-外加两条辅助命令：
+外加三条辅助命令：
 
 ```bash
 uv run ragdoctor recost runs/exp1          # 离线重算成本（不联网不花钱）
 uv run ragdoctor ask "问题" --docs ./docs  # 测完直接用某条管线问答
+uv run ragdoctor agree runs/exp1 --sample 30 --out annotations.jsonl   # 导出分层标注样本
+uv run ragdoctor agree runs/exp1 --annotations annotations.jsonl       # 回填 → 一致率报告
 ```
+
+`agree` 是 judge 可信度的落地（SPEC §3.4）：导出的标注表**刻意不含 judge 的判定与理由**
+（锚定效应），只有 question / reference_answer / answer 和空的 human_label 列；回填后
+一次报四样——3×3 混淆矩阵、accuracy 与相邻一致率、QWK 与 LWK、QWK 的 bootstrap CI，
+并强制打印样本量告警（n=30 的 CI 宽度普遍超过 ±0.2，只够说明 judge 可用，不足以比较
+judge 模型优劣）。
 
 ### 3.1 `genqa`：合成测试集
 

@@ -20,7 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = REPO_ROOT / "examples"
 CACHE_DIR = REPO_ROOT / ".ragdoctor_cache"
 
-# qid -> 必须出现在 evidence 页上的关键事实（与 generate_examples.py 内容对应）
+# qid -> 必须出现在 evidence 页上的关键事实（与 generate_examples.py 内容对应）。
+# q007 是扫描题：答案只存在于图片里，文本层必然为空（这正是它要考的东西），单独断言。
 FACTS = {
     "q001": "同比增长 18.3%",
     "q002": "28.76 亿元",
@@ -28,6 +29,7 @@ FACTS = {
     "q004": "不超过 200 万元",
     "q005": "2025 年 9 月 30 日",
     "q006": "12,000 QPS",
+    "q008": "λ = 532 nm",
 }
 
 
@@ -48,12 +50,14 @@ def qa():
 
 
 class TestExamplesIntegrity:
-    def test_three_pdfs_present(self, docs):
-        assert len(docs) == 3
+    def test_five_pdfs_present(self, docs):
+        """3 个文本档 + 扫描件样例 + 公式页样例——四类 meta.type 的桶都有数据来源。"""
+        assert len(docs) == 5
+        assert "sample_scan.pdf" in docs and "sample_formula.pdf" in docs
 
     def test_qa_well_formed(self, qa):
-        assert len(qa) == 6
-        assert len({q.qid for q in qa}) == 6
+        assert len(qa) == 8
+        assert len({q.qid for q in qa}) == 8
         for q in qa:
             assert q.evidence, q.qid
             assert q.reference_answer, q.qid
@@ -71,7 +75,27 @@ class TestExamplesIntegrity:
         for q in qa:
             ev = q.evidence[0]
             page_text = docs[ev.doc].pages[ev.page - 1].text
+            if q.meta.get("type") == "scan":
+                # 扫描题反向断言：evidence 页**没有**文本层——P1/P2 在它身上必然 parse_loss
+                assert not page_text.strip(), f"{q.qid} 的扫描页不应有文本层"
+                continue
             assert _norm(FACTS[q.qid]) in _norm(page_text), q.qid
+
+    def test_scan_doc_shape(self, docs):
+        """扫描样例：3 页、末页图片型、前两页有正文（DocStat「前 N 页」近似成立）。"""
+        scan = docs["sample_scan.pdf"]
+        assert scan.num_pages == 3
+        assert scan.pages[0].text.strip() and scan.pages[1].text.strip()
+        assert not scan.pages[2].text.strip()
+
+    def test_formula_page_has_math_signals(self, docs):
+        """公式样例：数学符号密度远超 genqa 的 0.005 阈值（meta.type=formula 的依据）。"""
+        import re as _re
+
+        formula = docs["sample_formula.pdf"]
+        text = "".join(p.text for p in formula.pages)
+        ratio = len(_re.findall(r"[←-⇿∀-⋿Α-ω±×÷√∞]", text)) / len(text)
+        assert ratio > 0.01
 
 
 @pytest.mark.skipif(

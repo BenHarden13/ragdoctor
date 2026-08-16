@@ -329,5 +329,134 @@ def recost(
         )
 
 
+@app.command()
+def agree(
+    run_dir: Annotated[Path, typer.Argument(help="run 的结果目录")],
+    sample: Annotated[int, typer.Option(help="导出模式：分层抽样条数（默认 30）")] = 30,
+    out: Annotated[Path | None, typer.Option(help="导出待标注表到该路径")] = None,
+    annotations: Annotated[Path | None, typer.Option(help="回填模式：读标注表出一致率报告")] = None,
+    pipeline: Annotated[str | None, typer.Option(help="用哪条管线的判定（缺省取第一条）")] = None,
+) -> None:
+    """judge 与人工的一致率（SPEC §3.4）：--out 导出分层样本；--annotations 回填出报告。"""
+    import json as _json
+
+    from ragdoctor.core.schema import load_qa
+    from ragdoctor.eval.agreement import (
+        annotation_rows,
+        correctness_agreement,
+        stratified_sample,
+    )
+    from ragdoctor.eval.cost import load_records
+    from ragdoctor.eval.judge import JudgeVerdict
+    from ragdoctor.eval.runner import load_manifest
+
+    if (out is None) == (annotations is None):
+        typer.secho(
+            "错误：--out（导出待标注样本）与 --annotations（回填出报告）必须二选一",
+            fg=typer.colors.RED, err=True,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        manifest = load_manifest(run_dir)
+        judge_path = run_dir / "judge.jsonl"
+        if not judge_path.is_file():
+            raise FileNotFoundError(f"{judge_path} 不存在：本轮没有 judge 结果，先跑 run（不带 --no-judge）")
+        verdicts = [
+            JudgeVerdict.model_validate(_json.loads(line))
+            for line in judge_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        names = sorted({v.pipeline for v in verdicts})
+        chosen = pipeline or names[0]
+        if chosen not in names:
+            raise ValueError(f"run 里没有管线 '{chosen}' 的判定，可选: {names}")
+        verdicts = [v for v in verdicts if v.pipeline == chosen]
+        qa_path = manifest.get("qa_path")
+        if not qa_path or not Path(qa_path).is_file():
+            raise FileNotFoundError(
+                f"manifest 里的 qa_path（{qa_path}）不可读——标注表需要 question/reference_answer"
+            )
+        queries = {q.qid: q for q in load_qa(qa_path)}
+        records = [r for r in load_records(run_dir / "runs.jsonl") if r.pipeline == chosen]
+    except _ERROR_TYPES as e:
+        _fail(e)
+        return
+
+    if out is not None:
+        qids = stratified_sample(verdicts, queries, n=sample)
+        rows = annotation_rows(records, queries, qids)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "w", encoding="utf-8", newline="\n") as f:
+            for row in rows:
+                f.write(_json.dumps(row, ensure_ascii=False) + "\n")
+        typer.echo(f"已导出 {len(rows)} 条待标注样本 → {out}（管线 {chosen}）")
+        typer.echo(
+            "标注须知：表里只有 question / reference_answer / answer 与空的 human_label 列——"
+            "judge 的判定与理由被刻意屏蔽（锚定效应）；human_label 填 "
+            "CORRECT / PARTIAL / INCORRECT / ABSTAIN。"
+        )
+        if len(rows) < sample:
+            typer.secho(
+                f"注意：样本池不足，只抽到 {len(rows)}/{sample} 条（不重复抽、不放宽标签约束）",
+                fg=typer.colors.YELLOW, err=True,
+            )
+        return
+
+    # ---- 回填模式：出一致率报告（四件套缺一不可） ----
+    try:
+        rows = [
+            _json.loads(line)
+            for line in annotations.read_text(encoding="utf-8-sig").splitlines()
+            if line.strip()
+        ]
+        verdict_by_qid = {v.qid: v for v in verdicts}
+        human: list[str] = []
+        judge: list[str] = []
+        skipped = 0
+        for row in rows:
+            label = str(row.get("human_label", "")).strip().upper()
+            if not label:
+                skipped += 1
+                continue
+            verdict = verdict_by_qid.get(row.get("qid"))
+            if verdict is None or verdict.label == "UNPARSABLE":
+                skipped += 1
+                continue
+            human.append(label)
+            judge.append(verdict.label)
+        if len(human) < 2:
+            raise ValueError(f"有效标注不足 2 条（跳过 {skipped} 条），无法计算一致率")
+    except _ERROR_TYPES as e:
+        _fail(e)
+        return
+
+    report = correctness_agreement(human, judge)
+    typer.echo(f"\njudge-人工一致率（管线 {chosen}，n={report.n}，跳过 {skipped} 条未标注/无法配对）")
+    header = "人工\\judge".ljust(14) + "".join(name[:8].rjust(10) for name in report.levels)
+    typer.echo(header)
+    for name, row in zip(report.levels, report.confusion, strict=True):
+        typer.echo(name[:13].ljust(14) + "".join(str(c).rjust(10) for c in row))
+    typer.echo(
+        f"\naccuracy = {report.accuracy:.4f}"
+        + (f"｜相邻一致率 = {report.adjacent_accuracy:.4f}" if report.adjacent_accuracy is not None else "")
+    )
+    for weight, value in report.kappa.items():
+        typer.echo(f"{weight} κ = {value:.4f}" if value == value else f"{weight} κ = NaN（退化）")
+    if report.kappa_ci is not None:
+        typer.echo(
+            f"κ 的 bootstrap 95% CI = [{report.kappa_ci[0]:.4f}, {report.kappa_ci[1]:.4f}]"
+            f"（{report.kappa_ci_weight}，B=10000，seed=0，丢弃退化重抽 {report.kappa_ci_degenerate_frac:.1%}）"
+        )
+    recalls = "，".join(
+        f"{k}={v:.2f}" if v is not None else f"{k}=n/a" for k, v in report.class_recall.items()
+    )
+    typer.echo(f"按人工类别的召回: {recalls}")
+    typer.echo(
+        "\n注意：n=30 的 CI 宽度普遍超过 ±0.2，这个数字只用于说明 judge 达到可用水平，"
+        "不足以支撑 judge 模型间比较或分域结论；分层样本上的 κ 不是总体 κ 的无偏估计。"
+    )
+
+
 if __name__ == "__main__":
     app()

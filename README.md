@@ -17,7 +17,7 @@ uv run pytest            # 561 项测试全部离线，不需要 API key
 SILICONFLOW_API_KEY=sk-你的key
 ```
 
-然后在自带的 3 个示例 PDF 上提问：
+然后在自带的 5 个示例 PDF（含扫描件与公式页样例）上提问：
 
 ```bash
 uv run ragdoctor ask "2024 年公司研发费用同比增长多少？" --docs examples
@@ -50,6 +50,10 @@ uv run ragdoctor report runs/exp1 --html report.html
 
 # 离线重算成本（不联网不花钱，用归档的价格快照）
 uv run ragdoctor recost runs/exp1
+
+# judge 与人工的一致率（SPEC §3.4）：导出 30 条分层样本 → 人工标注 → 回填出 kappa 报告
+uv run ragdoctor agree runs/exp1 --sample 30 --out annotations.jsonl
+uv run ragdoctor agree runs/exp1 --annotations annotations.jsonl
 ```
 
 ## 路线图
