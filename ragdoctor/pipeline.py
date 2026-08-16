@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from ragdoctor.chunkers.by_heading import ByHeadingChunker
 from ragdoctor.chunkers.fixed_window import FixedWindowChunker
 from ragdoctor.chunkers.tokenizer import load_tokenizer
 from ragdoctor.core.config import ComponentConfig, PipelineConfig
@@ -24,8 +25,12 @@ from ragdoctor.core.schema import (
 )
 from ragdoctor.embedders.api_embed import ApiEmbedder
 from ragdoctor.generators.deepseek import PROMPT_VERSION, DeepSeekGenerator
+from ragdoctor.parsers.mineru import MinerUParser
 from ragdoctor.parsers.pymupdf import PyMuPDFParser
+from ragdoctor.rerankers.api_rerank import ApiReranker
+from ragdoctor.retrievers.bm25 import BM25Retriever
 from ragdoctor.retrievers.dense import DenseRetriever
+from ragdoctor.retrievers.hybrid_rrf import HybridRRFRetriever
 
 
 def _sha256_of(path: Path, chunk_bytes: int = 1 << 20) -> str:
@@ -44,18 +49,31 @@ def _build_chunker(params: dict[str, Any]) -> FixedWindowChunker:
     return FixedWindowChunker(tokenizer=tokenizer, **params)
 
 
+def _build_heading_chunker(params: dict[str, Any]) -> ByHeadingChunker:
+    params = dict(params)
+    tokenizer = load_tokenizer(params.pop("tokenizer", None))
+    return ByHeadingChunker(tokenizer=tokenizer, **params)
+
+
 # 各类组件的注册表：注册名 -> 工厂（接收 YAML params 字典）
 PARSERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "pymupdf": lambda params: PyMuPDFParser(**params),
+    "mineru": lambda params: MinerUParser(**params),
 }
 CHUNKERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "fixed_window": _build_chunker,
+    "by_heading": _build_heading_chunker,
 }
 EMBEDDERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "api_embed": lambda params: ApiEmbedder(**params),
 }
 RETRIEVERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "dense": lambda params: DenseRetriever(**params),
+    "bm25": lambda params: BM25Retriever(**params),
+    "hybrid_rrf": lambda params: HybridRRFRetriever(**params),
+}
+RERANKERS: dict[str, Callable[[dict[str, Any]], Any]] = {
+    "api_rerank": lambda params: ApiReranker(**params),
 }
 GENERATORS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "deepseek": lambda params: DeepSeekGenerator(**params),
@@ -73,9 +91,10 @@ def _build_component(kind: str, registry: dict[str, Callable[[dict[str, Any]], A
 
 
 def build_pipeline(config: PipelineConfig) -> "Pipeline":
-    """按配置实例化整条管线。reranker 在 M3 接入，此前配置里必须为 null。"""
-    if config.reranker is not None:
-        raise NotImplementedError(f"reranker '{config.reranker.name}' 尚未接入（M3），请先设为 null")
+    """按配置实例化整条管线。reranker 可为 null（P1）或 api_rerank（P2）。"""
+    reranker = (
+        _build_component("reranker", RERANKERS, config.reranker) if config.reranker else None
+    )
     return Pipeline(
         config=config,
         parser=_build_component("parser", PARSERS, config.parser),
@@ -83,19 +102,30 @@ def build_pipeline(config: PipelineConfig) -> "Pipeline":
         embedder=_build_component("embedder", EMBEDDERS, config.embedder),
         retriever=_build_component("retriever", RETRIEVERS, config.retriever),
         generator=_build_component("generator", GENERATORS, config.generator),
+        reranker=reranker,
     )
 
 
 class Pipeline:
     """一条可运行的管线：先 index() 建库，再 ask() 问答。"""
 
-    def __init__(self, config: PipelineConfig, parser: Any, chunker: Any, embedder: Any, retriever: Any, generator: Any) -> None:
+    def __init__(
+        self,
+        config: PipelineConfig,
+        parser: Any,
+        chunker: Any,
+        embedder: Any,
+        retriever: Any,
+        generator: Any,
+        reranker: Any = None,
+    ) -> None:
         self.config = config
         self.parser = parser
         self.chunker = chunker
         self.embedder = embedder
         self.retriever = retriever
         self.generator = generator
+        self.reranker = reranker
         self.chunks: list[Chunk] = []
 
     async def index(self, docs_dir: str | Path) -> IndexRecord:
@@ -195,28 +225,39 @@ class Pipeline:
         t0 = time.perf_counter()
         query_vector, embed_usage = await self.embedder.embed_query(question)
         t1 = time.perf_counter()
-        hits = self.retriever.search(query_vector)
+        # query_text 是三种检索器的统一接口：dense 忽略它，BM25/混合检索必需
+        hits = self.retriever.search(query_vector, query_text=question)
         t2 = time.perf_counter()
+        usage = {"embed_query": embed_usage}
+        latency = {
+            "embed_query": (t1 - t0) * 1000,
+            "retrieve": (t2 - t1) * 1000,
+        }
+        if self.reranker is not None:
+            hits, rerank_usage = await self.reranker.rerank(question, hits)
+            t2b = time.perf_counter()
+            usage["rerank"] = rerank_usage
+            latency["rerank"] = (t2b - t2) * 1000
         answer, gen_usage = await self.generator.generate(question, [h.chunk for h in hits])
         t3 = time.perf_counter()
+        usage["generate"] = gen_usage
+        latency["generate"] = (t3 - t2) * 1000
+        # 墙钟而不是各段之和：求和会漏掉编排开销，并发/流式之后还会大于各段之和
+        latency["total"] = (t3 - t0) * 1000
         return RunRecord(
             qid=qid,
             pipeline=self.config.name,
             question=question,
             answer=answer,
             retrieval=RetrievalResult(qid=qid, hits=hits),
-            usage={"embed_query": embed_usage, "generate": gen_usage},
-            latency_ms={
-                "embed_query": (t1 - t0) * 1000,
-                "retrieve": (t2 - t1) * 1000,
-                "generate": (t3 - t2) * 1000,
-                # 墙钟而不是三段之和：求和会漏掉编排开销，并发/流式之后还会大于各段之和
-                "total": (t3 - t0) * 1000,
-            },
+            usage=usage,
+            latency_ms=latency,
             created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             meta={
                 "prompt_version": PROMPT_VERSION,
                 "qa_type": qa_type or "unknown",
+                # rerank 重排 + 截断之后，检索命中顺序 ≠ 送进生成器的顺序，
+                # 从 hits 反推上下文必然错（F11）——现在就记实际顺序
                 "generator_context_chunk_ids": [h.chunk.chunk_id for h in hits],
             },
         )

@@ -1,0 +1,65 @@
+# P2 strong（SPEC §2）：MinerU 重解析（保留表格结构）→ 按标题切块 →
+# bge-m3 + BM25 混合检索（RRF 融合）→ bge-reranker-v2-m3 → DeepSeek 生成。
+#
+# 与 P1 的三点差异各治一个病：
+#   1. MinerU：纯文本抽取把表格的列-值对应关系弄断（examples 年报第 2 页实测：
+#      同比变动的 +12.4% 被换行甩到下一行），表格桶的 parse_loss 主要来自这里；
+#   2. 混合检索：向量管语义改写，BM25 管字面精确命中（数字、型号、条款号）——
+#      中文上 BM25 必须自带 jieba+bigram 分词（bm25s 默认分词在中文上恒 0 分）；
+#   3. rerank：检索是「召回」，rerank 是「排序」——把 gold 排进 top_n 比多捞
+#      几页候选便宜得多，而且 top_n 截断直接缩小生成器的上下文（省钱 + 提速）。
+#
+# mineru 是可选依赖（torch 全家桶较重）：没装时先在别的环境预跑
+#   mineru -p 文档.pdf -o 输出目录
+# 再把下面 parser.params.work_dir 指向该输出目录即可复用结果。
+name: strong
+description: MinerU 结构化解析 + 标题切块 + bge-m3/BM25 混合检索(RRF) + bge-reranker + DeepSeek-V4-Flash 生成
+
+parser:
+  name: mineru
+  params:
+    work_dir: .ragdoctor_cache/mineru   # content_list 缓存目录（可指向预跑输出）
+    timeout: 1800.0                     # 单份 PDF 的 mineru CLI 超时（秒）
+
+chunker:
+  name: by_heading
+  params:
+    max_tokens: 512
+    min_tokens: 32                      # 过短的节并入前一块（标题块除外）
+    tokenizer: BAAI/bge-m3              # 计数口径与 embedding 同一把尺子
+
+embedder:
+  name: api_embed
+  params:
+    provider: siliconflow
+    base_url: https://api.siliconflow.cn/v1
+    model: BAAI/bge-m3
+    api_key_env: SILICONFLOW_API_KEY
+    batch_size: 32
+    concurrency: 8
+
+retriever:
+  name: hybrid_rrf
+  params:
+    top_k: 10            # 融合后送 rerank 的候选数
+    rrf_k: 60            # RRF 平滑常数（Cornacchia 2009 标准值）
+    fetch_multiplier: 3  # 每侧取回 top_k × 3 进融合池
+
+reranker:
+  name: api_rerank
+  params:
+    provider: siliconflow
+    base_url: https://api.siliconflow.cn/v1
+    model: BAAI/bge-reranker-v2-m3       # 价格表里的免费档（生产口径按 Pro 影子价）
+    api_key_env: SILICONFLOW_API_KEY
+    top_n: 5             # rerank 后送生成器的 chunk 数（P1 是 10，这里上下文更浓缩）
+
+generator:
+  name: deepseek
+  params:
+    provider: siliconflow
+    base_url: https://api.siliconflow.cn/v1
+    model: deepseek-ai/DeepSeek-V4-Flash
+    api_key_env: SILICONFLOW_API_KEY
+    temperature: 0.0
+    max_tokens: 1024

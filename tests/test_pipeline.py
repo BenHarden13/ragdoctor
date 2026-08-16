@@ -58,9 +58,9 @@ class TestBuildPipeline:
         with pytest.raises(ValueError, match="dense"):
             build_pipeline(cfg)
 
-    def test_reranker_not_implemented_yet(self):
-        cfg = _config(reranker=ComponentConfig(name="api_rerank"))
-        with pytest.raises(NotImplementedError, match="M3"):
+    def test_unknown_reranker_lists_options(self):
+        cfg = _config(reranker=ComponentConfig(name="不存在"))
+        with pytest.raises(ValueError, match="api_rerank"):
             build_pipeline(cfg)
 
     def test_baseline_preset_builds_offline(self, monkeypatch):

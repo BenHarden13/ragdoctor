@@ -277,13 +277,21 @@ def run(
 @app.command()
 def report(
     run_dir: Annotated[Path, typer.Argument(help="run 的结果目录")],
+    html: Annotated[Path | None, typer.Option(help="同时导出单文件 HTML 报告到该路径")] = None,
 ) -> None:
-    """出终端体检报告：分域对比表 + 结论句 + 溯源信息（HTML 版在 M3）。"""
+    """出终端体检报告：分域对比表 + 结论句 + 溯源信息；--html 另出单文件网页版。"""
     from ragdoctor.report.terminal import render_report
 
     try:
         render_report(run_dir)
-    except _ERROR_TYPES as e:
+        if html is not None:
+            from ragdoctor.report.html import render_html
+
+            content = render_html(run_dir)
+            html.parent.mkdir(parents=True, exist_ok=True)
+            html.write_text(content, encoding="utf-8")
+            typer.echo(f"\nHTML 报告已写入 {html}（单文件，双击即可打开）")
+    except (*_ERROR_TYPES,) as e:
         _fail(e)
 
 

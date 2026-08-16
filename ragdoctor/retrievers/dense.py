@@ -38,8 +38,18 @@ class DenseRetriever:
         self._chunks = list(chunks)
         self._index = index
 
-    def search(self, query_vector: list[float], top_k: int | None = None) -> list[RetrievedChunk]:
-        """检索 top-k，返回按相似度降序、rank 从 1 起的命中列表。"""
+    def search(
+        self,
+        query_vector: list[float],
+        top_k: int | None = None,
+        *,
+        query_text: str = "",
+    ) -> list[RetrievedChunk]:
+        """检索 top-k，返回按相似度降序、rank 从 1 起的命中列表。
+
+        query_text 是三种检索器的统一接口参数（BM25/混合检索需要），dense 侧
+        刻意忽略——向量检索用不上它，强行解析反而引入无谓的预处理差异。
+        """
         if self._index is None:
             raise RuntimeError("索引尚未构建，请先调用 build()")
         k = self.top_k if top_k is None else top_k

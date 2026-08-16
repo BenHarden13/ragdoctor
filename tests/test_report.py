@@ -158,3 +158,38 @@ def _matrix(summary):
         buckets.remove("总体")
         buckets.append("总体")
     return pipelines, buckets, matrix
+
+
+class TestHtmlReport:
+    def test_html_single_file_with_drilldown(self, run_dir):
+        """单文件硬约束：无外部 http(s) 引用；下钻表覆盖全部记录；关键区块齐全。"""
+        from ragdoctor.report.html import render_html
+
+        html = render_html(run_dir)
+        assert html.startswith("<!DOCTYPE html>")
+        assert "RAGDoctor 分域体检报告" in html
+        assert "nDCG@10 ★" in html and "Page-Recall@5" in html
+        assert "逐题下钻" in html and "Recall@k" in html
+        assert "judge=undef" not in html and "judge-m" in html
+        # 12 条记录（2 管线 × 6 题）全部在下钻表里
+        assert html.count("<details") == 12
+        # 无外部资源：双击打开不能依赖网络
+        assert 'src="http' not in html and "href=\"http" not in html
+        # SVG 折线存在
+        assert "<polyline" in html
+
+    def test_html_renders_for_no_judge_run(self, tmp_path):
+        import asyncio
+
+        pipe = offline_pipeline(tmp_path, name="solo", generator_handler=_generator_handler())
+        asyncio.run(
+            run_suite(
+                pipelines=[pipe], queries=load_qa(QA_PATH), docs_dir=EXAMPLES_DIR,
+                out_dir=tmp_path / "exp", qa_path=QA_PATH, prices=fake_price_table(),
+            )
+        )
+        from ragdoctor.report.html import render_html
+
+        html = render_html(tmp_path / "exp")
+        assert "judge" in html  # 溯源区如实显示，但下钻判定列是 —
+        assert html.count("<details") == 6

@@ -406,7 +406,7 @@ def _summarize(
 
     latency = aggregate_latency(
         [r for r in records if not r.error],
-        stages=["retrieve", "generate", "total"],
+        stages=["retrieve", "rerank", "generate", "total"],  # rerank 缺失的管线自然得 n=0
         scope="api",
         group_by=lambda r: r.pipeline,
     )

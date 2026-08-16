@@ -1,6 +1,6 @@
 # RAGDoctor
 
-面向中文复杂文档的 RAG 评测基准与管线选型系统。规格见 [SPEC.md](SPEC.md)，当前处于 M2（评测层）阶段。
+面向中文复杂文档的 RAG 评测基准与管线选型系统。规格见 [SPEC.md](SPEC.md)，**详细介绍（使用 / 设计原理 / 评测方法 / 亮点）见 [docs/GUIDE.md](docs/GUIDE.md)**，当前处于 M3 收尾（P2 管线 + HTML 报告已接入，待真实语料验证）阶段。
 
 ## 快速开始
 
@@ -42,9 +42,11 @@ uv run ragdoctor genqa --docs examples --out qa.jsonl
 
 # 同一批文档 + 同一套问题过管线，落盘全套结果（runs/ 目录：记录/指标/判定/成本/manifest）
 uv run ragdoctor run --docs examples --qa examples/qa.jsonl --pipelines baseline --out runs/exp1
+# P2 strong（MinerU + 混合检索 + rerank）：mineru 是可选依赖，见 configs/strong.yaml 注释
+uv run ragdoctor run --docs examples --qa examples/qa.jsonl --pipelines strong --out runs/exp2
 
-# 终端分域体检报告：对比表 + 模板结论句 + 溯源信息
-uv run ragdoctor report runs/exp1
+# 终端分域体检报告：对比表 + 模板结论句 + 溯源信息；--html 另出单文件网页版（可逐题下钻）
+uv run ragdoctor report runs/exp1 --html report.html
 
 # 离线重算成本（不联网不花钱，用归档的价格快照）
 uv run ragdoctor recost runs/exp1
