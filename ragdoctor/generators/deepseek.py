@@ -14,7 +14,13 @@ from __future__ import annotations
 
 import httpx
 
-from ragdoctor.core.api import ApiError, post_json, require_api_key, usage_from_response
+from ragdoctor.core.api import (
+    ApiError,
+    cached_usage,
+    post_json,
+    require_api_key,
+    usage_from_response,
+)
 from ragdoctor.core.cache import DiskCache
 from ragdoctor.core.context import render_context_blocks
 from ragdoctor.core.schema import Chunk, TokenUsage
@@ -78,7 +84,9 @@ class DeepSeekGenerator:
             # 命中缓存：回填归档的 token 数但置 requests=0。
             # 不能返回全 0 usage——那样重跑评测时成本表会一片 0，而「这条管线每问多少钱」
             # 恰恰是选型要看的数字。requests=0 让 billed 口径正确地算出「本次没花钱」。
-            return cached["content"], self._cached_usage(cached.get("usage"))
+            return cached["content"], cached_usage(
+                cached.get("usage"), model=self.model, provider=self.provider
+            )
         # 结构不符（缓存文件被截断/篡改）按未命中处理，与 DiskCache 的降级策略一致
 
         api_key = require_api_key(self.api_key_env)
@@ -97,19 +105,6 @@ class DeepSeekGenerator:
         self._cache.set("llm", cache_key, {"content": content, "usage": usage.model_dump()})
         return content, usage
 
-    def _cached_usage(self, archived: object) -> TokenUsage:
-        """把归档的 usage 还原成「冷启动 token 数 + requests=0」。
-
-        旧缓存（M1 写入的）没有 provider/requests 字段，pydantic 会用默认值填上，
-        requests 默认就是 0，正好符合「本地缓存命中」的语义——无需迁移旧缓存。
-        """
-        base = TokenUsage(model=self.model, provider=self.provider)
-        if isinstance(archived, dict):
-            try:
-                base = TokenUsage.model_validate(archived)
-            except Exception:
-                return base  # 归档结构异常：宁可少记 token，不让评测中断
-        return base.model_copy(update={"requests": 0, "attempts": 0})
 
     def build_messages(self, question: str, contexts: list[Chunk]) -> list[dict[str, str]]:
         """拼装 RAG 对话：system 定规则，user 带编号出处的参考资料 + 问题。

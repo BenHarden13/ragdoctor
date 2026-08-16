@@ -321,8 +321,12 @@ def check_numeric_grounding(cand: Candidate, quote_text: str) -> FilterVerdict:
     """答案里的数字能不能在引文里找到（幻觉数字的最后一道纯规则防线）。
 
     kind ∈ {numeric, aggregate} 时判据必须**放宽成「至少一个数字命中」**：这两类的答案
-    是算出来的（增长率、合计、极值），原文里根本没有那个数——套默认判据会把这两类
+    是算出来的（增长率、合计、极值），结果那个数原文里根本没有——套默认判据会把这两类
     正确的题全部丢掉。这是整个过滤层最容易写错的一处。
+
+    放宽到「至少一个」而不是「完全不查」是刻意保守：答案与引文一个数字都对不上时仍然拒，
+    代价是「纯推算且不复述任何原文数字」的答案会被误杀，换来的是模型凭空造一组数不会
+    溜进基准——合成数据里候选过剩，宁可少一道题。
     """
     answer_numbers = extract_numbers(cand.reference_answer)
     if not answer_numbers:

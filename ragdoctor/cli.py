@@ -1,4 +1,7 @@
-"""typer CLI 入口。genqa / run / report / ask 各命令随里程碑逐步接入。"""
+"""typer CLI 入口：ask（M1）/ genqa / run / report / recost（M2）。
+
+重量级依赖一律函数内 import：`ragdoctor version` / `--help` 不该为 faiss/numpy 买单。
+"""
 
 import asyncio
 from pathlib import Path
@@ -19,6 +22,24 @@ def main() -> None:
     """typer 在只有单个命令时会把它提升为根命令；空 callback 固定为子命令模式。"""
 
 
+# CLI 侧统一把库层异常翻译成「友好错误 + exit 1」：字典取键、错误映射这些接线
+# 打错字时，库层测试全绿也拦不住用户崩在裸 traceback 上
+import yaml  # noqa: E402 —— 只为把 YAMLError 纳入统一错误映射（纯 Python，极轻）
+
+_ERROR_TYPES = (
+    FileNotFoundError,
+    NotImplementedError,
+    ValueError,
+    RuntimeError,  # tokenizer 下载失败、索引未构建等已带用户指引的错误
+    yaml.YAMLError,  # 用户自定义管线/genqa YAML 语法错误（非 ValueError 子类）
+)
+
+
+def _fail(exc: Exception) -> None:
+    typer.secho(f"错误：{exc}", fg=typer.colors.RED, err=True)
+    raise typer.Exit(code=1) from exc
+
+
 @app.command()
 def version() -> None:
     """打印版本号。"""
@@ -36,8 +57,6 @@ def ask(
     重量级依赖（faiss/numpy/pymupdf）在函数内 import：保证 `ragdoctor version`
     这类轻命令不用为它们买单。
     """
-    import yaml
-
     from ragdoctor.core.api import ApiError
     from ragdoctor.core.config import load_pipeline
     from ragdoctor.core.env import load_env_file
@@ -65,16 +84,8 @@ def ask(
             return await pipe.ask(question)
 
         record = asyncio.run(_run())
-    except (
-        ApiError,
-        FileNotFoundError,
-        NotImplementedError,
-        ValueError,
-        RuntimeError,  # tokenizer 下载失败、索引未构建等已带用户指引的错误
-        yaml.YAMLError,  # 用户自定义管线 YAML 语法错误（非 ValueError 子类）
-    ) as e:
-        typer.secho(f"错误：{e}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(code=1) from e
+    except (ApiError, *_ERROR_TYPES) as e:
+        _fail(e)
 
     typer.echo("\n【答案】")
     typer.echo(record.answer)
@@ -90,6 +101,224 @@ def ask(
         f"【延迟】检索 {record.latency_ms['retrieve']:.0f}ms | "
         f"生成 {record.latency_ms['generate']:.0f}ms"
     )
+
+
+@app.command()
+def genqa(
+    docs: Annotated[Path, typer.Option(help="PDF 文档目录")] = Path("examples"),
+    out: Annotated[Path, typer.Option(help="输出 qa.jsonl（已存在且 --resume 时合并续写）")] = Path("qa.jsonl"),
+    k: Annotated[int | None, typer.Option(help="每页出题数，缺省用配置文件的值")] = None,
+    concurrency: Annotated[int | None, typer.Option(help="窗口并发数")] = None,
+    no_critic: Annotated[bool, typer.Option("--no-critic", help="关掉 critic 质控层")] = False,
+    no_roundtrip: Annotated[bool, typer.Option("--no-roundtrip", help="关掉 round-trip 验证层")] = False,
+    unanswerable_ratio: Annotated[float, typer.Option(help="不可回答题比例（v1 默认 0，M4 再开）")] = 0.0,
+    resume: Annotated[bool, typer.Option("--resume/--no-resume", help="读入已有 qa.jsonl，qid 冻结只补新页")] = True,
+    config: Annotated[Path | None, typer.Option(help="genqa 角色配置 YAML，缺省用包内 configs/genqa.yaml")] = None,
+    report_out: Annotated[Path | None, typer.Option(help="漏斗表 GenQAReport 的落盘路径")] = None,
+) -> None:
+    """从 PDF 自动合成带出处页码的 QA 测试集（评测的起点：没有测试集就先造一个）。"""
+    import json as _json
+
+    from ragdoctor.core.config import load_prices
+    from ragdoctor.core.env import load_env_file
+    from ragdoctor.core.schema import load_qa
+    from ragdoctor.eval.cost import stage_cost_rmb
+    from ragdoctor.genqa import GenQAOptions, build_genqa_clients, load_genqa_config, synthesize, write_qa_jsonl
+    from ragdoctor.parsers.pymupdf import PyMuPDFParser
+
+    try:
+        load_env_file()
+        settings = load_genqa_config(config)
+        pdf_paths = sorted(docs.glob("*.pdf"))
+        if not pdf_paths:
+            raise FileNotFoundError(f"目录 {docs} 下没有 PDF 文件（v1 只支持 PDF）")
+        parsed = [PyMuPDFParser().parse(p) for p in pdf_paths]
+        for doc, path in zip(parsed, pdf_paths, strict=True):
+            typer.echo(f"已解析 {doc.doc_id}：{doc.num_pages} 页")
+
+        old = load_qa(out) if resume and out.is_file() else []
+        generator, critic, verifier, equiv = build_genqa_clients(settings)
+        options = GenQAOptions(
+            k=k if k is not None else settings.k,
+            concurrency=concurrency if concurrency is not None else settings.concurrency,
+            use_critic=not no_critic,
+            use_roundtrip=not no_roundtrip,
+            unanswerable_ratio=unanswerable_ratio,
+        )
+
+        async def _run():
+            return await synthesize(
+                parsed,
+                generator=generator,
+                critic=critic if options.use_critic else None,
+                verifier=verifier if options.use_roundtrip else None,
+                equiv=equiv if options.use_roundtrip else None,
+                options=options,
+                existing_qids=[q.qid for q in old],
+                existing_questions=[q.question for q in old],
+            )
+
+        queries, genqa_report = asyncio.run(_run())
+        write_qa_jsonl(out, [*old, *queries])
+        if report_out is not None:
+            report_out.write_text(
+                _json.dumps(genqa_report.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+    except _ERROR_TYPES as e:  # ApiError 会被 synthesize 的窗口级失败隔离吞掉，不会到这里
+        _fail(e)
+        return
+
+    prices = load_prices()
+    overhead = 0.0
+    for usage in genqa_report.usage.values():
+        price = prices.lookup(usage.model, usage.provider)
+        if price is not None:
+            overhead += stage_cost_rmb(usage, price)
+    typer.echo(
+        f"\n新增 {len(queries)} 题（原有 {len(old)} 题）→ {out}"
+        f"｜窗口 {genqa_report.windows_planned} 个，候选 {genqa_report.candidates_generated} 条"
+    )
+    top_rejects = sorted(genqa_report.rejects.items(), key=lambda kv: -kv[1])[:5]
+    if top_rejects:
+        typer.echo("漏斗主要拒绝原因: " + "，".join(f"{k}×{v}" for k, v in top_rejects))
+    if genqa_report.window_errors:
+        typer.secho(
+            f"警告：{len(genqa_report.window_errors)} 个窗口失败（已隔离，详见 report）",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
+    typer.echo(f"评测开销（eval_overhead，不进管线成本）：约 ¥{overhead:.4f}")
+    typer.echo("下一步：人工筛改 qa.jsonl 后 → ragdoctor run --qa " + str(out))
+
+
+@app.command()
+def run(
+    docs: Annotated[Path, typer.Option(help="PDF 文档目录")] = Path("examples"),
+    qa: Annotated[Path, typer.Option(help="qa.jsonl 路径")] = Path("qa.jsonl"),
+    pipelines: Annotated[str, typer.Option(help="逗号分隔的管线名或 YAML 路径")] = "baseline",
+    out: Annotated[Path, typer.Option(help="结果目录")] = Path("runs/exp1"),
+    no_judge: Annotated[bool, typer.Option("--no-judge", help="只跑检索指标与成本，不评答案")] = False,
+    no_faithfulness: Annotated[bool, typer.Option("--no-faithfulness", help="不评忠实度")] = False,
+    limit: Annotated[int | None, typer.Option(help="只跑前 N 题（调试）")] = None,
+    concurrency: Annotated[int | None, typer.Option(help="问题并发数（进 manifest，延迟只在相同并发度下可比）")] = None,
+    force: Annotated[bool, typer.Option("--force", help="丢弃已有结果目录重跑")] = False,
+    judge_config: Annotated[Path | None, typer.Option(help="judge 配置 YAML")] = None,
+) -> None:
+    """跑评测：同一批文档 + 同一套问题，过指定管线，落盘全套结果（SPEC §1.1）。"""
+    from ragdoctor.core.api import ApiError
+    from ragdoctor.core.config import load_pipeline
+    from ragdoctor.core.env import load_env_file
+    from ragdoctor.core.schema import load_qa
+    from ragdoctor.eval.judge import CorrectnessJudge, FaithfulnessJudge
+    from ragdoctor.eval.runner import run_suite
+    from ragdoctor.pipeline import build_pipeline
+
+    try:
+        load_env_file()
+        queries = load_qa(qa)
+        if limit is not None:
+            queries = queries[:limit]
+        pipes = [
+            build_pipeline(load_pipeline(name.strip()))
+            for name in pipelines.split(",")
+            if name.strip()
+        ]
+        judge: CorrectnessJudge | None = None
+        faithfulness: FaithfulnessJudge | None = None
+        if not no_judge:
+            from ragdoctor.eval.judge import load_judge_config
+
+            settings = load_judge_config(judge_config)
+            # J12 的机器校验（按模型名精确匹配；同族检测留 M4）：
+            # judge 与回答模型同名 = 自我偏好 + 相关误差，直接拦下而不是靠人记得
+            for pipe in pipes:
+                generator_model = str(pipe.config.generator.params.get("model", ""))
+                if settings.model == generator_model:
+                    raise ValueError(
+                        f"judge 模型 {settings.model} 与管线 '{pipe.config.name}' 的生成模型相同："
+                        "judge 必须与回答模型跨家族（J12），请改 configs/judge.yaml"
+                    )
+            judge = CorrectnessJudge.from_settings(settings)
+            if not no_faithfulness:
+                faithfulness = FaithfulnessJudge.from_settings(settings)
+        summary = asyncio.run(
+            run_suite(
+                pipes,
+                queries,
+                docs,
+                out,
+                qa_path=qa,
+                judge=judge,
+                faithfulness=faithfulness,
+                concurrency=concurrency if concurrency is not None else 8,
+                force=force,
+            )
+        )
+    except (ApiError, *_ERROR_TYPES) as e:
+        _fail(e)
+        return
+
+    typer.echo(f"\n完成：{summary.n_queries} 题 × {len(summary.pipelines)} 条管线 → {out}")
+    for name in summary.pipelines:
+        done = summary.n_done.get(name, 0)
+        errors = summary.n_errors.get(name, 0)
+        line = f"  {name}: 成功 {done}/{summary.n_queries}"
+        if errors:
+            line += f"，失败 {errors}（已隔离，详见 runs.jsonl 的 error 字段）"
+        typer.echo(line)
+    if summary.judged:
+        typer.echo("  judge: 已评" + ("（含忠实度）" if summary.faithfulness else ""))
+    for warning in summary.warnings[:5]:
+        typer.secho(f"  ⚠ {warning}", fg=typer.colors.YELLOW, err=True)
+    typer.echo(f"\n看报告：uv run ragdoctor report {out}")
+
+
+@app.command()
+def report(
+    run_dir: Annotated[Path, typer.Argument(help="run 的结果目录")],
+) -> None:
+    """出终端体检报告：分域对比表 + 结论句 + 溯源信息（HTML 版在 M3）。"""
+    from ragdoctor.report.terminal import render_report
+
+    try:
+        render_report(run_dir)
+    except _ERROR_TYPES as e:
+        _fail(e)
+
+
+@app.command()
+def recost(
+    run_dir: Annotated[Path, typer.Argument(help="run 的结果目录")],
+    prices: Annotated[Path | None, typer.Option(help="新价格表 YAML（缺省用归档快照）")] = None,
+    basis: Annotated[str, typer.Option(help="list=标准成本 / billed=本次账单 / if_paid=免费模型影子成本")] = "list",
+) -> None:
+    """离线重算成本：不联网、不花钱，用价格快照复算每个数字。"""
+    from ragdoctor.core.config import PriceTable, load_prices
+    from ragdoctor.eval.cost import recost as recost_run
+
+    try:
+        if basis not in ("list", "billed", "if_paid"):
+            raise ValueError(f"未知 basis '{basis}'，可选: list / billed / if_paid")
+        import yaml
+
+        table = (
+            PriceTable.model_validate(yaml.safe_load(prices.read_text(encoding="utf-8")))
+            if prices is not None
+            else load_prices()
+        )
+        result = recost_run(run_dir, table, basis=basis)
+    except _ERROR_TYPES as e:
+        _fail(e)
+        return
+
+    typer.echo(f"成本重算（basis={basis}）· {run_dir}")
+    for name, summary in sorted(result.items()):
+        missing = f"，缺价格: {summary.missing_prices}" if summary.missing_prices else ""
+        typer.echo(
+            f"  {name}: 共 ¥{summary.total_rmb:.4f}（均 ¥{summary.mean_rmb:.6f}/题，"
+            f"账单口径 ¥{summary.billed_total_rmb:.4f}{missing}）"
+        )
 
 
 if __name__ == "__main__":

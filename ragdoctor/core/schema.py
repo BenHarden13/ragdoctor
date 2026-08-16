@@ -173,6 +173,11 @@ class RunRecord(BaseModel):
         default_factory=dict, description="阶段名 -> 耗时毫秒，如 retrieve / generate"
     )
     created_at: str = Field(default="", description="ISO 8601 时间戳，由调用方填写")
+    error: str | None = Field(
+        default=None,
+        description="该题该管线的失败原因（如 ApiError）。None = 成功；"
+        "失败题照样落一行 JSONL——汇总时剔除分子分母、表脚注报失败数，而不是让整轮中断",
+    )
     meta: dict[str, Any] = Field(default_factory=dict)
 
 

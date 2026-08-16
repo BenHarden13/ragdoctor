@@ -1,0 +1,38 @@
+# LLM-as-judge 配置（评测仪器，不是被测系统的一部分）。
+#
+# judge 不进 pipeline.py 的组件注册表：build_pipeline 对未实现的组件直接抛
+# NotImplementedError，说明那套注册表的语义是「构成被测系统的部件」。把仪器塞进被测系统，
+# 配置上就允许「P1 用宽松 judge、P2 用严格 judge」这种破坏可比性的用法——用配置结构把
+# 错误用法变成不可能。因此本文件独立成一份，全部管线共用同一台仪器。
+#
+# 模型名必须写全并随结果归档：Qwen/Qwen3.5-397B-A17B 是 API 的 model 字段原文，写错拿到
+# 404（core/api.py 已把 404 翻译成「接口或模型名不存在」）。托管平台会静默升级同名模型的
+# 后端权重，所以 manifest 里除模型名还要记评测日期。
+judge:
+  provider: siliconflow                  # 价格表 key = provider:model
+  base_url: https://api.siliconflow.cn/v1
+  # 与回答模型 deepseek-ai/DeepSeek-V4-Flash 跨厂商跨家族。理由不只是「避免自我偏好」，
+  # 更是**相关误差**：同族 judge 会以完全相同的方式读错同一张表，把 table 桶系统性抬高。
+  model: Qwen/Qwen3.5-397B-A17B
+  api_key_env: SILICONFLOW_API_KEY       # 与 embedding/生成共用一个 key，不引入第二套限流与退避
+  temperature: 0.0                       # 可复现的必要条件，但远非充分条件（见下）
+  # SiliconFlow 的非标准扩展参数。一律 false：思考型模型的 reasoning token 是否计 output
+  # 计费，价格页上没有说明（已核过），开着就没法把成本算准。
+  enable_thinking: false
+  concurrency: 4                         # judge 是唯一对每条 (qid × pipeline) 都发请求的组件
+  timeout: 180.0
+  correctness:
+    max_tokens: 512
+  faithfulness:
+    max_tokens: 2048                     # 12 条断言 ×（逐字回抄 + 中文 reason）撑得爆 1024
+    max_statements: 12
+    max_context_tokens: 24000            # 超了切多窗口分判，绝不截断上下文
+#
+# temperature=0 不等于确定性：MoE 服务的专家路由受批处理组成影响、浮点归约顺序不固定，
+# 托管平台还会静默换后端权重。真正保证复现的是 DiskCache + 归档原始 JSON，README 里
+# 不要把 temperature 0 说成充分条件。
+#
+# SiliconFlow 的参数表里没有 seed、没有 logprobs（逐项确认过）——所以 G-Eval 那套按
+# 标签概率加权的做法在本项目根本做不了，judge 只能输出离散标签。response_format 只有
+# 泛化的 type 字段、没有 json_schema 子字段，也没说明哪些模型支持，因此代码侧一律假设
+# 它可能不生效，靠健壮解析 + 重试一次兜底。

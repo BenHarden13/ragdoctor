@@ -211,10 +211,27 @@ def load_pipeline(name_or_path: str | Path) -> PipelineConfig:
         path = Path(name_or_path)
     else:
         path = BUILTIN_CONFIG_DIR / f"{text}.yaml"
-        if not path.is_file():
-            builtin = sorted(p.stem for p in BUILTIN_CONFIG_DIR.glob("*.yaml") if p.stem != "prices")
-            raise FileNotFoundError(f"没有内置管线 '{text}'，可选: {builtin}")
+        if not path.is_file() or not _is_pipeline_config(path):
+            raise FileNotFoundError(f"没有内置管线 '{text}'，可选: {builtin_pipelines()}")
     return PipelineConfig.model_validate(_load_yaml(path))
+
+
+def builtin_pipelines() -> list[str]:
+    """内置管线名清单。
+
+    configs/ 里还住着 prices.yaml、judge.yaml 这类非管线配置，靠「有没有 parser 键」
+    区分而不是维护一份排除名单——后者每加一个新配置就得记得同步，忘了就会让用户
+    在错误提示里看到一个根本不能用的「管线」。
+    """
+    return sorted(p.stem for p in BUILTIN_CONFIG_DIR.glob("*.yaml") if _is_pipeline_config(p))
+
+
+def _is_pipeline_config(path: Path) -> bool:
+    try:
+        data = _load_yaml(path)
+    except (ValueError, FileNotFoundError):
+        return False
+    return isinstance(data, dict) and "parser" in data
 
 
 def load_prices(path: str | Path | None = None) -> PriceTable:

@@ -78,9 +78,18 @@ class TestValidation:
 
 class TestPrices:
     def test_builtin_prices_cover_p1_models(self):
-        """价格表必须覆盖 baseline 配置实际引用的生成模型。"""
+        """价格表必须覆盖 baseline 配置实际引用的模型。
+
+        v2 起查询走 lookup(model, provider)：key 是 provider:model，因为同名模型在不同托管方
+        价差可达 4 倍，裸模型名会给出差 4 倍的成本结论。
+        """
         prices = load_prices()
-        generator_model = load_pipeline("baseline").generator.params["model"]
-        assert generator_model in prices.models
-        assert "BAAI/bge-m3" in prices.models
-        assert prices.models[generator_model].input_per_mtok_rmb > 0
+        generator = load_pipeline("baseline").generator
+        price = prices.lookup(generator.params["model"], generator.params["provider"])
+        assert price is not None
+        assert price.tiers[0].input_per_mtok_rmb > 0
+        assert prices.lookup("BAAI/bge-m3", "siliconflow") is not None
+
+    def test_unknown_model_returns_none_not_zero_price(self):
+        """缺价格必须显式返回 None：静默算 0 会让报告宣称「这条管线免费」。"""
+        assert load_prices().lookup("no-such-model", "siliconflow") is None

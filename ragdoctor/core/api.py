@@ -105,6 +105,24 @@ def _parse_retry_after(value: str | None) -> float | None:
         return None
 
 
+def cached_usage(archived: object, *, model: str, provider: str = "") -> TokenUsage:
+    """把归档在缓存值里的 usage 还原成「冷启动 token 数 + requests=0」。
+
+    所有带 LLM 缓存的组件（生成器、judge、genqa）共用这一份：三处各写一遍时，
+    任何一处忘了置 requests=0，那一层的成本就会被算成真花了钱。
+
+    旧缓存（M1 写入的）没有 provider/requests 字段，pydantic 用默认值填上，
+    requests 默认 0 正好符合「本地缓存命中」的语义——无需迁移历史缓存。
+    """
+    base = TokenUsage(model=model, provider=provider)
+    if isinstance(archived, dict):
+        try:
+            base = TokenUsage.model_validate(archived)
+        except Exception:
+            return base  # 归档结构异常：宁可少记 token，也不让评测中断
+    return base.model_copy(update={"requests": 0, "attempts": 0})
+
+
 def usage_from_response(
     model: str, data: dict[str, Any], *, provider: str = "", attempts: int = 1
 ) -> TokenUsage:

@@ -1,0 +1,27 @@
+# genqa 四个角色（生成 / critic / 答题 / 等价判定）的模型配置。
+#
+# G14（硬约束）：四个角色至少三个模型，且都 ≠ 被测管线的生成模型
+# （baseline 生成是 deepseek-ai/DeepSeek-V4-Flash）。理由不只是「避免自我偏好」，
+# 更是**相关误差**：同族模型会以完全相同的方式把同一道题读错，critic/验证就形同虚设。
+# 本配置用 Qwen 系三个不同尺寸的模型，与 DeepSeek 跨家族。
+#
+# 换模型只改本文件；api_key 只从环境变量读（api_key_env），绝不写进配置。
+genqa:
+  base_url: https://api.siliconflow.cn/v1
+  provider: siliconflow
+  api_key_env: SILICONFLOW_API_KEY        # 与 embedding/生成/judge 共用一个 key
+  k: 3                                    # 每页出题数；DataMorgana 实验超过 3 后同页候选高度同质
+  concurrency: 4
+  roles:
+    gen:                                  # 出题：质量最敏感，用最强的
+      model: Qwen/Qwen3.5-397B-A17B
+      max_tokens: 3072                    # 3 条带 quote 的 QA 会截断在 1024
+    critic:                               # 判问题是否自足 + 原地重写：便宜即可
+      model: Qwen/Qwen3.6-35B-A3B
+      max_tokens: 2048
+    verify:                               # round-trip 答题者：要真能答对题
+      model: Qwen/Qwen3.5-122B-A10B
+      max_tokens: 1024
+    equiv:                                # 等价判定：输入短，便宜档
+      model: Qwen/Qwen3.6-35B-A3B
+      max_tokens: 512

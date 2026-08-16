@@ -180,8 +180,16 @@ class Pipeline:
             created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
 
-    async def ask(self, question: str, qid: str = "adhoc") -> RunRecord:
-        """单条问答：查询向量化 → 检索 → 生成，逐阶段记录 usage 与延迟。"""
+    async def ask(
+        self, question: str, qid: str = "adhoc", *, qa_type: str | None = None
+    ) -> RunRecord:
+        """单条问答：查询向量化 → 检索 → 生成，逐阶段记录 usage 与延迟。
+
+        qa_type 由评测层从 Query.meta 复制进来（bucket_of 是唯一入口），让落盘的
+        RunRecord 自带分桶信息——报告阶段不再需要回读 qa.jsonl 才能分桶。
+        meta["generator_context_chunk_ids"] 现在就记（F11）：M3 接 reranker 后检索
+        命中顺序不再等于送进生成器的顺序，届时从 hits 反推必然错。
+        """
         if not question.strip():
             raise ValueError("问题为空，请提供要查询的问题")
         t0 = time.perf_counter()
@@ -202,7 +210,13 @@ class Pipeline:
                 "embed_query": (t1 - t0) * 1000,
                 "retrieve": (t2 - t1) * 1000,
                 "generate": (t3 - t2) * 1000,
+                # 墙钟而不是三段之和：求和会漏掉编排开销，并发/流式之后还会大于各段之和
+                "total": (t3 - t0) * 1000,
             },
             created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            meta={"prompt_version": PROMPT_VERSION},
+            meta={
+                "prompt_version": PROMPT_VERSION,
+                "qa_type": qa_type or "unknown",
+                "generator_context_chunk_ids": [h.chunk.chunk_id for h in hits],
+            },
         )

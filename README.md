@@ -1,12 +1,12 @@
 # RAGDoctor
 
-面向中文复杂文档的 RAG 评测基准与管线选型系统。规格见 [SPEC.md](SPEC.md)，当前处于 M1（骨架 + P1 管线）阶段。
+面向中文复杂文档的 RAG 评测基准与管线选型系统。规格见 [SPEC.md](SPEC.md)，当前处于 M2（评测层）阶段。
 
 ## 快速开始
 
 ```bash
 uv sync
-uv run pytest            # 153 项测试全部离线，不需要 API key
+uv run pytest            # 561 项测试全部离线，不需要 API key
 ```
 
 ## 试一下 P1 管线
@@ -32,6 +32,24 @@ uv run ragdoctor ask "2024 年公司研发费用同比增长多少？" --docs ex
 - **API key 只从环境变量读**，不进任何配置文件。`.env` 出于安全只接受配置类变量名，代理与 TLS 证书类变量会被忽略（需要设代理请在 shell 里 `export`）。
 - 换生成模型只需改 `ragdoctor/configs/baseline.yaml` 里的 `base_url` / `model` / `api_key_env` 三行。
 
+## 跑一轮评测（M2）
+
+`ask` 之外，现在有完整的评测三件套（需要上面的 `.env`）：
+
+```bash
+# 没有测试集？从文档自动合成 QA（带出处页码 + 三层质控）
+uv run ragdoctor genqa --docs examples --out qa.jsonl
+
+# 同一批文档 + 同一套问题过管线，落盘全套结果（runs/ 目录：记录/指标/判定/成本/manifest）
+uv run ragdoctor run --docs examples --qa examples/qa.jsonl --pipelines baseline --out runs/exp1
+
+# 终端分域体检报告：对比表 + 模板结论句 + 溯源信息
+uv run ragdoctor report runs/exp1
+
+# 离线重算成本（不联网不花钱，用归档的价格快照）
+uv run ragdoctor recost runs/exp1
+```
+
 ## 路线图
 
-M2 评测层（genqa、页对齐检索指标、LLM-as-judge、成本统计）→ M3 P2 管线 + HTML 报告 → M4 P3 视觉管线 + CDocRAG-mini 数据集。详见 [SPEC.md](SPEC.md) §7。
+M2 评测层（genqa、页对齐检索指标、LLM-as-judge、成本统计、run/report CLI）→ M3 P2 管线 + HTML 报告 → M4 P3 视觉管线 + CDocRAG-mini 数据集。详见 [SPEC.md](SPEC.md) §7。

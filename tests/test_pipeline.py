@@ -131,8 +131,16 @@ class TestEndToEndOffline:
         assert [h.rank for h in record.retrieval.hits] == list(range(1, len(record.retrieval.hits) + 1))
         assert record.retrieval.page_hits()  # 页对齐映射可用
         assert set(record.usage) == {"embed_query", "generate"}
-        assert set(record.latency_ms) == {"embed_query", "retrieve", "generate"}
+        # total 是墙钟 t3-t0，不是三段之和：求和会漏掉编排开销
+        assert set(record.latency_ms) == {"embed_query", "retrieve", "generate", "total"}
+        assert record.latency_ms["total"] >= sum(
+            record.latency_ms[s] for s in ("embed_query", "retrieve", "generate")
+        )
         assert record.meta["prompt_version"] == PROMPT_VERSION
+        # F11：生成器实际收到的上下文 id 现在就记，M3 reranker 接入后从 hits 反推必然错
+        assert record.meta["generator_context_chunk_ids"] == [
+            h.chunk.chunk_id for h in record.retrieval.hits
+        ]
         assert record.created_at
 
     def test_empty_docs_dir_friendly_error(self, tmp_path, monkeypatch):

@@ -8,3 +8,6 @@ __pycache__/
 runs/
 dist/
 *.egg-info/
+
+# MCP 工具的运行日志，不属于项目产物
+.playwright-mcp/
