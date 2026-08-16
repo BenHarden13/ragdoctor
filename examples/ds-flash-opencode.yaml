@@ -1,0 +1,45 @@
+# 用户自定义管线示例：生成走 OpenCode Go 订阅网关（deepseek-v4-flash）。
+# 与内置 baseline 唯一的差别是 generator 三行（base_url / model / api_key_env）。
+# key 放 .env 的 OPENCODE_API_KEY=，绝不写进本文件。
+#
+# 限制：opencode 网关没有 /embeddings 端点，embedder 仍走 SiliconFlow 的免费 bge-m3
+# （该档需要账户余额 > 0）。冒烟用 --no-judge；judge 也走 SiliconFlow（configs/judge.yaml）。
+name: ds-flash-opencode
+description: PyMuPDF + 固定滑窗 + bge-m3 稠密检索 + OpenCode Go 网关的 DeepSeek-V4-Flash 生成
+
+parser:
+  name: pymupdf
+
+chunker:
+  name: fixed_window
+  params:
+    chunk_size: 512
+    overlap: 64
+    tokenizer: BAAI/bge-m3
+
+embedder:
+  name: api_embed
+  params:
+    provider: siliconflow
+    base_url: https://api.siliconflow.cn/v1
+    model: BAAI/bge-m3
+    api_key_env: SILICONFLOW_API_KEY
+    batch_size: 32
+    concurrency: 8
+
+retriever:
+  name: dense
+  params:
+    top_k: 10
+
+reranker: null
+
+generator:
+  name: deepseek
+  params:
+    provider: opencode                          # 价格表里的订阅制条目（按官方价暂估）
+    base_url: https://opencode.ai/zen/go/v1
+    model: deepseek-v4-flash
+    api_key_env: OPENCODE_API_KEY
+    temperature: 0.0
+    max_tokens: 1024

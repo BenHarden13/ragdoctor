@@ -130,6 +130,19 @@ models:
         output_per_mtok_rmb: 6.00
         cache_hit_input_per_mtok_rmb: 0.025
 
+  # ---------- OpenCode Go 订阅网关（2026-08-16 接入；仅生成，无 embeddings 端点） ----------
+  "opencode:deepseek-v4-flash":                    # 冒烟/开发用；正式评测建议走官方或 SiliconFlow
+    provider: opencode
+    billing: token
+    source_url: https://opencode.ai/go
+    effective_from: "2026-08-16"
+    note: >-
+      OpenCode Go 是订阅制（$10/月，V4-Flash 配额 31650 次/5h），按 token 的边际成本为 0。
+      此处按 DeepSeek 官方 list 价暂估，保持 cost_rmb「上生产要花多少钱」的口径不变；
+      订阅内的真实账单请按月费折算，勿引用本条目做成本结论。
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 1.00, output_per_mtok_rmb: 2.00}
+
   # ---------- 阿里云百炼（价格页 2026-07-25 更新；Batch 半价与缓存折扣互斥，v1 不建模 Batch） ----------
   "bailian:qwen3.7-max":
     provider: bailian
