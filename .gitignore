@@ -3,9 +3,11 @@ __pycache__/
 .coverage
 .venv/
 .pytest_cache/
+.ruff_cache/
 .ragdoctor_cache/
 .env
-runs/
+runs/*
+!runs/demo_report.html
 dist/
 *.egg-info/
 

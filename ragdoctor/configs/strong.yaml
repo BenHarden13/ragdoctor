@@ -18,8 +18,9 @@ description: MinerU 结构化解析 + 标题切块 + bge-m3/BM25 混合检索(RR
 parser:
   name: mineru
   params:
-    work_dir: .ragdoctor_cache/mineru   # content_list 缓存目录（可指向预跑输出）
+    work_dir: .ragdoctor_cache/mineru   # *_content_list.json 缓存目录（可指向预跑输出）
     timeout: 1800.0                     # 单份 PDF 的 mineru CLI 超时（秒）
+    fallback: pymupdf_struct            # 未装 mineru 时自动用内置几何表格+标题解析，开箱即跑
 
 chunker:
   name: by_heading

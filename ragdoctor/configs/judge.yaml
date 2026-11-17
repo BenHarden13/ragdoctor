@@ -11,9 +11,9 @@
 judge:
   provider: siliconflow                  # 价格表 key = provider:model
   base_url: https://api.siliconflow.cn/v1
-  # 与回答模型 deepseek-ai/DeepSeek-V4-Flash 跨厂商跨家族。理由不只是「避免自我偏好」，
-  # 更是**相关误差**：同族 judge 会以完全相同的方式读错同一张表，把 table 桶系统性抬高。
-  model: Qwen/Qwen3.5-397B-A17B
+  # 与 P1/P2 回答模型（DeepSeek 系）及 P3 回答模型（Qwen3-VL 系）均跨厂商跨家族（智谱 GLM-5 系）。
+  # 注：早期 Qwen3.5-397B-A17B 已于 2026 下半年从 SiliconFlow 下架，现对齐实测在售旗舰 zai-org/GLM-5.3。
+  model: zai-org/GLM-5.3
   api_key_env: SILICONFLOW_API_KEY       # 与 embedding/生成共用一个 key，不引入第二套限流与退避
   temperature: 0.0                       # 可复现的必要条件，但远非充分条件（见下）
   # SiliconFlow 的非标准扩展参数。一律 false：思考型模型的 reasoning token 是否计 output

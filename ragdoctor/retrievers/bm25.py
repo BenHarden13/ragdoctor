@@ -101,7 +101,7 @@ class BM25Retriever:
         self._chunks = list(chunks)
         corpus = [self._split(c.text) for c in chunks]
         retriever = bm25s.BM25(method="lucene", k1=self.k1, b=self.b)
-        retriever.index(corpus)
+        retriever.index(corpus, show_progress=False)
         self._retriever = retriever
 
     def search(
@@ -116,7 +116,7 @@ class BM25Retriever:
         if k < 1:
             raise ValueError(f"top_k 必须为正数，得到 {k}")
         results, scores = self._retriever.retrieve(
-            [self._split(query_text)], k=min(k, len(self._chunks))
+            [self._split(query_text)], k=min(k, len(self._chunks)), show_progress=False
         )
         hits: list[RetrievedChunk] = []
         for idx, score in zip(results[0], scores[0]):

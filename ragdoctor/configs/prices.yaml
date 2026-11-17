@@ -13,7 +13,7 @@
 version: 2
 currency: CNY
 unit: per_mtok
-fetched_at: "2026-07-26"
+fetched_at: "2026-11-18"
 
 models:
   # ---------- SiliconFlow（价格页有独立的「缓存命中」列） ----------
@@ -64,6 +64,38 @@ models:
     effective_from: "2026-07-26"
     tiers:
       - {max_input_tokens: null, input_per_mtok_rmb: 1.80, output_per_mtok_rmb: 10.80}
+
+  "siliconflow:Qwen/Qwen3.8-27B":                  # 2026Q4 在售（genqa verify 角色）
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-11-18"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 1.20, output_per_mtok_rmb: 4.80}
+
+  "siliconflow:zai-org/GLM-5.3":                   # 2026Q4 默认跨家族 Judge（与 DeepSeek / Qwen-VL 均异族）
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-11-18"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 2.00, output_per_mtok_rmb: 8.00}
+
+  "siliconflow:zai-org/GLM-5.3-Flash":             # genqa 等价判定轻量角色
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-11-18"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.50, output_per_mtok_rmb: 2.00}
+
+  "siliconflow:deepseek-ai/DeepSeek-V4.1-Flash":
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-11-18"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 1.00, output_per_mtok_rmb: 2.00, cache_hit_input_per_mtok_rmb: 0.02}
 
   "siliconflow:BAAI/bge-m3":                       # P1 embedding：免费档
     provider: siliconflow
@@ -130,7 +162,7 @@ models:
         output_per_mtok_rmb: 6.00
         cache_hit_input_per_mtok_rmb: 0.025
 
-  # ---------- OpenCode Go 订阅网关（2026-08-16 接入；仅生成，无 embeddings 端点） ----------
+  # ---------- OpenCode Go 订阅网关（仅生成，无 embeddings 端点） ----------
   "opencode:deepseek-v4-flash":                    # 冒烟/开发用；正式评测建议走官方或 SiliconFlow
     provider: opencode
     billing: token
@@ -142,6 +174,49 @@ models:
       订阅内的真实账单请按月费折算，勿引用本条目做成本结论。
     tiers:
       - {max_input_tokens: null, input_per_mtok_rmb: 1.00, output_per_mtok_rmb: 2.00}
+
+  "opencode:deepseek-v4.1-flash":
+    provider: opencode
+    billing: token
+    source_url: https://opencode.ai/go
+    effective_from: "2026-11-18"
+    note: OpenCode Go 2026Q4 默认高速模型，口径同 deepseek-v4-flash 按官方 list 价暂估
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 1.00, output_per_mtok_rmb: 2.00}
+
+  # ---------- 视觉多模态模型（P3 visual 管线：跨家族避开 Qwen Judge 同族误差） ----------
+  "siliconflow:THUDM/GLM-4.5V":                    # P3 visual 默认生成模型（智谱系，与 Qwen Judge 跨家族）
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-11-18"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 2.00, output_per_mtok_rmb: 6.00}
+
+  "siliconflow:deepseek-ai/deepseek-vl2":
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-11-18"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.99, output_per_mtok_rmb: 0.99}
+
+  "siliconflow:Qwen/Qwen3-VL-32B-Instruct":
+    provider: siliconflow
+    billing: token
+    source_url: https://siliconflow.cn/pricing
+    effective_from: "2026-11-18"
+    note: 注意若与 Qwen 系 judge 同场使用需换跨家族 judge（J12）
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 1.50, output_per_mtok_rmb: 4.50}
+
+  "bailian:qwen3-vl-embedding":                    # 百炼原生多模态向量（P3 无本地 GPU 时的云端选项）
+    provider: bailian
+    billing: token
+    source_url: https://help.aliyun.com/zh/model-studio/models
+    effective_from: "2026-11-18"
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.70, output_per_mtok_rmb: 0.0}
 
   # ---------- 阿里云百炼（价格页 2026-07-25 更新；Batch 半价与缓存折扣互斥，v1 不建模 Batch） ----------
   "bailian:qwen3.7-max":
@@ -189,6 +264,17 @@ models:
     note: 另有 100 万 token / 90 天免费额度；额度型免费是账户级状态，评测工具无从得知已用多少，v1 不建模
     tiers:
       - {max_input_tokens: null, input_per_mtok_rmb: 0.5, output_per_mtok_rmb: 0.0}
+
+  # ---------- 本地零 API Key 组件与 GPU 算力 ----------
+  "local:char_ngram":
+    provider: local
+    billing: token
+    free: true
+    paid_equivalent: "siliconflow:Pro/BAAI/bge-m3"
+    effective_from: "2026-11-18"
+    note: 本地 CPU 字符/词 n-gram 哈希向量（零 API key 离线可跑）；生产影子成本对照付费 bge-m3
+    tiers:
+      - {max_input_tokens: null, input_per_mtok_rmb: 0.0, output_per_mtok_rmb: 0.0}
 
   # ---------- 本地 GPU（P3 视觉管线：成本不是 token 而是卡时） ----------
   "local:colqwen2":

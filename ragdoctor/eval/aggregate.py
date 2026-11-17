@@ -338,15 +338,18 @@ def conclusion_sentence(comparisons: Sequence[Comparison], bucket: str) -> str:
 
 
 def indexed_pages_of(index_records: Iterable) -> set[tuple[str, int]]:
-    """从 IndexRecord 提取「解析出正文」的页集合，供失败三分解判断解析层丢失。
+    """从 IndexRecord 提取实际进入索引的 (doc_id, page_no) 集合，供失败三分解判断解析层丢失。
 
-    注意 DocStat 只记了 pages_with_text 的**数量**而非具体页号，这里按「前 N 页」
-    近似展开——扫描件通常整份无文本，这个近似对 P1/P2 的归因足够；P3 接入后
-    若需要精确页号，DocStat 要改成记页号集合。
+    优先使用 DocStat.indexed_pages（精确记录 chunk/图片块覆盖的页码，中间夹杂扫描页也不串位）；
+    兼容早期未填 indexed_pages 的历史归档时回退到 1..pages_with_text 近似。
     """
     pages: set[tuple[str, int]] = set()
     for record in index_records:
         for doc in record.docs:
             doc_id = normalize_doc_id(doc.doc_id)
-            pages.update((doc_id, p) for p in range(1, doc.pages_with_text + 1))
+            explicit = getattr(doc, "indexed_pages", None)
+            if explicit:
+                pages.update((doc_id, int(p)) for p in explicit)
+            else:
+                pages.update((doc_id, p) for p in range(1, doc.pages_with_text + 1))
     return pages

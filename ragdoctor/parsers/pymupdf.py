@@ -21,7 +21,7 @@ class PyMuPDFParser:
         pages: list[Page] = []
         with pymupdf.open(path) as pdf:
             for index, page in enumerate(pdf):
-                pages.append(Page(page_no=index + 1, text=page.get_text("text")))
+                pages.append(Page(page_no=index + 1, text=page.get_text("text").replace("\x00", "")))
         return Document(
             doc_id=path.name,
             source_path=str(path),

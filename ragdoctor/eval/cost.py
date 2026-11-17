@@ -176,7 +176,13 @@ def _split_billed_input(usage: TokenUsage, billed_prompt: int) -> tuple[int, int
     return max(billed_prompt - cached - write, 0), cached, write
 
 
-def stage_cost_rmb(usage: TokenUsage, price: ModelPrice, *, basis: Basis = "list") -> float:
+def stage_cost_rmb(
+    usage: TokenUsage,
+    price: ModelPrice,
+    *,
+    basis: Basis = "list",
+    as_of: str | None = None,
+) -> float:
     """单个阶段、单个模型的成本（元）。三个 basis 共用这一个公式。
 
     档位一律按 prompt_tokens（**含** cached_tokens）选：阶梯的自变量是「单次请求的输入 token
@@ -206,10 +212,12 @@ def stage_cost_rmb(usage: TokenUsage, price: ModelPrice, *, basis: Basis = "list
         + write * tier.cache_write_input_rmb()
         + completion * tier.output_per_mtok_rmb
     ) / 1e6
-    return rmb * price.discount
+    return rmb * price.effective_discount(as_of)
 
 
-def compute_cost_rmb(compute: Mapping[str, float], price: ModelPrice) -> float:
+def compute_cost_rmb(
+    compute: Mapping[str, float], price: ModelPrice, *, as_of: str | None = None
+) -> float:
     """非 token 计价：{"gpu_hours": 0.7} × hourly_rmb，或 {"pages": 1200} × per_page_rmb。
 
     白名单校验 key，未知 key **报错**而不是静默忽略（IndexRecord.compute 是开放 dict，
@@ -230,7 +238,7 @@ def compute_cost_rmb(compute: Mapping[str, float], price: ModelPrice) -> float:
         if unit_price is None:
             raise PriceLookupError(f"计价资源 '{key}' 需要的单价 {field} 未配置（价格表里留空）")
         total += amount * unit_price
-    return total * price.discount
+    return total * price.effective_discount(as_of)
 
 
 def effective_embed_tokens(chunks: Sequence[Chunk], *, special_tokens_per_text: int = 2) -> int:

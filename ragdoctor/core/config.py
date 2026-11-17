@@ -36,7 +36,9 @@ class PipelineConfig(BaseModel):
     description: str = ""
     parser: ComponentConfig
     chunker: ComponentConfig
-    embedder: ComponentConfig
+    embedder: ComponentConfig | None = Field(
+        default=None, description="向量化器；纯稀疏检索（如 bm25）可设为 null"
+    )
     retriever: ComponentConfig
     reranker: ComponentConfig | None = None
     generator: ComponentConfig
@@ -160,6 +162,16 @@ class ModelPrice(BaseModel):
             self.input_per_mtok_rmb = self.tiers[0].input_per_mtok_rmb
             self.output_per_mtok_rmb = self.tiers[0].output_per_mtok_rmb
         return self
+
+    def effective_discount(self, as_of: str | None = None) -> float:
+        """按可选的参考日期（YYYY-MM-DD）校验限时折扣是否过期。
+
+        不传 as_of 时直接返回 discount（保持归档快照复算的确定性：recost 复算的是当时口径）；
+        传入实验当日日期且已超过 discount_until 时，退回原价 1.0。
+        """
+        if as_of and self.discount_until and as_of > self.discount_until:
+            return 1.0
+        return self.discount
 
 
 class PriceTable(BaseModel):

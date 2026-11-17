@@ -18,10 +18,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class Page(BaseModel):
-    """一页文档的解析结果。"""
+    """一页文档的解析结果。文本管线填 text，视觉管线填 image_path。"""
 
     page_no: int = Field(ge=1, description="页码，1-based")
     text: str = ""
+    image_path: str | None = Field(default=None, description="整页渲染图片路径（P3 视觉管线）")
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class Document(BaseModel):
@@ -38,14 +40,15 @@ class Document(BaseModel):
 
 
 class Chunk(BaseModel):
-    """一个检索单元。滑窗切块可能跨页，故来源页码是列表。"""
+    """一个检索单元。滑窗切块可能跨页，故来源页码是列表；视觉管线以单页图片为单元。"""
 
     chunk_id: str
     doc_id: str
-    text: str
+    text: str = ""
     pages: list[Annotated[int, Field(ge=1)]] = Field(
         min_length=1, description="覆盖的来源页码（1-based），顺序由 chunker 决定"
     )
+    image_path: str | None = Field(default=None, description="页级图片路径（P3 视觉管线）")
     token_count: int | None = None
     meta: dict[str, Any] = Field(default_factory=dict)
 
@@ -187,10 +190,15 @@ class DocStat(BaseModel):
     doc_id: str
     pages: int = Field(description="物理页数，每千页成本的分母")
     pages_with_text: int = Field(description="解析出正文的页数；与 pages 的差就是扫描页")
+    indexed_pages: list[int] = Field(
+        default_factory=list,
+        description="实际进入检索索引的 1-based 页码集合（精确归因 parse_loss，避免前 N 页近似）",
+    )
     chunks: int = 0
     chunk_tokens: int = 0
     sha256: str = ""
     bytes: int = 0
+    meta: dict[str, Any] = Field(default_factory=dict)
 
 
 class IndexRecord(BaseModel):

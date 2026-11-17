@@ -120,9 +120,9 @@ class TestRunCommand:
 
     def test_run_judge_same_model_as_generator_rejected(self, tmp_path, monkeypatch, offline_prices):
         """J12 机器校验：judge 与生成模型同名必须在开跑前拦下，而不是靠人记得。"""
-        # judge.yaml 默认 Qwen/Qwen3.5-397B-A17B；把打桩管线的生成模型配成同一个
+        # judge.yaml 默认 zai-org/GLM-5.3；把打桩管线的生成模型配成同一个
         fake = FakePipeline2()
-        fake.config = _pipeline_config("qwen-judge", generator_model="Qwen/Qwen3.5-397B-A17B")
+        fake.config = _pipeline_config("same-judge", generator_model="zai-org/GLM-5.3")
         monkeypatch.setattr("ragdoctor.pipeline.build_pipeline", lambda config: fake)
         result = runner.invoke(
             app,

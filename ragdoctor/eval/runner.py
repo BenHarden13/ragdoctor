@@ -259,7 +259,11 @@ def _manifest_payload(
             name: {
                 "parser": pipe.config.parser.name,
                 "chunker": pipe.config.chunker.name,
-                "embedder": pipe.config.embedder.params.get("model", ""),
+                "embedder": (
+                    pipe.config.embedder.params.get("model", pipe.config.embedder.name)
+                    if pipe.config.embedder
+                    else None
+                ),
                 "retriever": pipe.config.retriever.name,
                 "reranker": pipe.config.reranker.name if pipe.config.reranker else None,
                 "generator": pipe.config.generator.params.get("model", ""),
@@ -362,7 +366,7 @@ def _summarize(
                 )
             )
 
-    # 成本按桶分组（group_by 必须走 bucket_of 单一入口）；「总体」列单独补一份全量聚合
+    # 成本按 (管线, 分桶) 细粒度分组，同时保留管线汇总与跨管线桶汇总字段兼容
     successful_records = [r for r in records if not r.error]
     cost_by_pipeline = aggregate_costs(
         successful_records, prices, group_by=lambda r: r.pipeline
@@ -373,8 +377,14 @@ def _summarize(
     overall_cost = aggregate_costs(successful_records, prices)
     if overall_cost:
         cost_by_bucket[OVERALL_BUCKET] = next(iter(overall_cost.values()))
+    cost_by_pipe_bucket = aggregate_costs(
+        successful_records, prices, group_by=lambda r: f"{r.pipeline}::{bucket_of(r)}"
+    )
     for report in bucket_reports:
-        summary = cost_by_bucket.get(report.bucket)
+        if report.bucket == OVERALL_BUCKET:
+            summary = cost_by_pipeline.get(report.pipeline)
+        else:
+            summary = cost_by_pipe_bucket.get(f"{report.pipeline}::{report.bucket}")
         if summary:
             report.mean_cost_rmb = summary.mean_rmb
             report.cost_partial = bool(summary.missing_prices)
@@ -614,12 +624,28 @@ async def run_suite(
 
             if faithfulness is not None:
                 chunk_pool = {c.chunk_id: c for c in pipe.chunks}
-                faith_items = [
-                    (r, generator_contexts(r, chunk_pool))
-                    for r in successful
-                    if r.pipeline == name and r.qid in queries_by_qid
-                ]
-                faith_results.extend(await faithfulness.score_all(faith_items))
+                is_visual = bool(pipe.chunks) and all(
+                    c.image_path and not c.text.strip() for c in pipe.chunks
+                )
+                faith_items = []
+                for r in successful:
+                    if r.pipeline != name or r.qid not in queries_by_qid:
+                        continue
+                    ctxs = generator_contexts(r, chunk_pool)
+                    if is_visual:
+                        ctxs = [
+                            c.model_copy(update={"text": str(c.meta.get("text_proxy", ""))})
+                            if not c.text.strip()
+                            else c
+                            for c in ctxs
+                        ]
+                    faith_items.append((r, ctxs))
+                faith_results.extend(
+                    await faithfulness.score_all(
+                        faith_items,
+                        context_mode="page_text_proxy" if is_visual else "chunk_text",
+                    )
+                )
         _write_jsonl(out_dir / "judge.jsonl", verdicts)
         if faithfulness is not None:
             _write_jsonl(out_dir / "faithfulness.jsonl", faith_results)

@@ -576,7 +576,7 @@ class TestPriceTableSchema:
         assert BUILTIN.version == 2
         assert BUILTIN.unit == "per_mtok"
         assert BUILTIN.currency == "CNY"
-        assert BUILTIN.fetched_at == "2026-07-26"
+        assert BUILTIN.fetched_at == "2026-11-18"
 
     def test_same_model_different_provider_differs_fourfold(self):
         """C4 的直接证据：DeepSeek-V4-Pro 官方 ¥3/¥6，SiliconFlow ¥12/¥24。"""

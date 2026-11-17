@@ -1061,7 +1061,7 @@ class TestJudgeConfig:
         把 table 桶系统性抬高——这比「避免自我偏好」更要命。"""
         settings = load_judge_config()
         generator_model = load_pipeline("baseline").generator.params["model"]
-        assert settings.model == "Qwen/Qwen3.5-397B-A17B"
+        assert settings.model == "zai-org/GLM-5.3"
         assert settings.model.split("/")[0].lower() not in generator_model.lower()
 
     def test_config_shape(self):
