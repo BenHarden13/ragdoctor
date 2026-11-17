@@ -381,7 +381,7 @@ runs/exp1/
 |---|---|---|
 | M1 | 骨架 + P1 端到端 | ✅ |
 | M2 | 评测层（genqa / 指标 / judge / 成本 / 终端报告 / CLI） | ✅ |
-| M3 | P2 管线（MinerU / 混合检索 / rerank）+ HTML 报告 | ✅ 组件齐（MinerU 运行时为可选依赖，待真实语料验证） |
-| M4 | P3 视觉管线（ColQwen2）+ CDocRAG-mini 数据集 | ⬜ |
-| M5 | 实验周（全量评测 + 消融 + badcase 分析） | ⬜ |
-| M6 | 发布周（双语 README / Dockerfile / 技术文章） | ⬜ |
+| M3 | P2 管线（MinerU + 内置 `pymupdf_struct` 自动回退 / 混合检索 / rerank）+ 交互式单文件 HTML 报告 | ✅ |
+| M4 | P3 视觉管线（整页图像 + VLM/ColQwen2.5 MaxSim 检索 + 跨家族看图生成）+ `CDocRAG-mini` 四域数据集（8 PDF / 40 QA） | ✅ |
+| M5 | 四域全量评测对比 + 失败归因三分解可视化 + 按题多管线横向 Badcase 诊断台 + `doctor`/`demo` 工具链 | ✅ |
+| M6 | 中英双语 README / `Dockerfile` / 离线可复现归档 | ✅ |

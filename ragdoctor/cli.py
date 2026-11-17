@@ -1,4 +1,4 @@
-"""typer CLI 入口：ask（M1）/ genqa / run / report / recost（M2）。
+"""typer CLI 入口：ask / genqa / run / report / recost / agree / doctor / demo。
 
 重量级依赖一律函数内 import：`ragdoctor version` / `--help` 不该为 faiss/numpy 买单。
 """
@@ -73,10 +73,11 @@ def ask(
 
         async def _run():
             index = await pipe.index(docs)
-            embed = index.usage["embed_docs"]
+            embed = index.usage.get("embed_docs")
+            emb_tok = embed.prompt_tokens if embed is not None else 0
             typer.echo(
                 f"已索引 {len(index.docs)} 份文档 / {index.total_pages} 页 → "
-                f"{index.total_chunks} 个块（embed {embed.prompt_tokens} token，"
+                f"{index.total_chunks} 个块（embed {emb_tok} token，"
                 f"{index.latency_ms['total']:.0f}ms，缓存命中不计费）"
             )
             for skipped in index.skipped_docs:
@@ -93,8 +94,10 @@ def ask(
     typer.echo("\n【检索出处页 Top5】")
     typer.echo("  " + "；".join(f"《{ev.doc}》第 {ev.page} 页" for ev in pages))
     gen = record.usage["generate"]
+    eq = record.usage.get("embed_query")
+    eq_tok = eq.prompt_tokens if eq is not None else 0
     typer.echo(
-        f"\n【消耗】查询 embed {record.usage['embed_query'].prompt_tokens} token | "
+        f"\n【消耗】查询 embed {eq_tok} token | "
         f"生成 {gen.prompt_tokens}+{gen.completion_tokens} token"
     )
     typer.echo(
@@ -230,14 +233,29 @@ def run(
             from ragdoctor.eval.judge import load_judge_config
 
             settings = load_judge_config(judge_config)
-            # J12 的机器校验（按模型名精确匹配；同族检测留 M4）：
-            # judge 与回答模型同名 = 自我偏好 + 相关误差，直接拦下而不是靠人记得
+            # J12 机器校验：同名硬拦截，同家族给出相关误差告警
+            def _family(m: str) -> str:
+                low = m.lower()
+                for fam in ("deepseek", "qwen", "glm", "kimi", "moonshot", "claude", "gpt", "gemini"):
+                    if fam in low:
+                        return fam
+                return ""
+
+            judge_fam = _family(settings.model)
             for pipe in pipes:
                 generator_model = str(pipe.config.generator.params.get("model", ""))
                 if settings.model == generator_model:
                     raise ValueError(
                         f"judge 模型 {settings.model} 与管线 '{pipe.config.name}' 的生成模型相同："
                         "judge 必须与回答模型跨家族（J12），请改 configs/judge.yaml"
+                    )
+                gen_fam = _family(generator_model)
+                if judge_fam and gen_fam and judge_fam == gen_fam:
+                    typer.secho(
+                        f"注意（J12）：管线 '{pipe.config.name}' 生成模型 ({generator_model}) 与 judge ({settings.model}) "
+                        f"同属 {judge_fam} 家族，可能引入同族读表相关误差",
+                        fg=typer.colors.YELLOW,
+                        err=True,
                     )
             judge = CorrectnessJudge.from_settings(settings)
             if not no_faithfulness:
@@ -278,19 +296,20 @@ def run(
 def report(
     run_dir: Annotated[Path, typer.Argument(help="run 的结果目录")],
     html: Annotated[Path | None, typer.Option(help="同时导出单文件 HTML 报告到该路径")] = None,
+    main_metric: Annotated[str | None, typer.Option("--main-metric", help="切换主指标展示（默认读 manifest 的 ndcg@10）")] = None,
 ) -> None:
-    """出终端体检报告：分域对比表 + 结论句 + 溯源信息；--html 另出单文件网页版。"""
+    """出终端体检报告：分域对比表 + 失败归因 + 结论句 + 溯源信息；--html 另出单文件交互式网页版。"""
     from ragdoctor.report.terminal import render_report
 
     try:
-        render_report(run_dir)
+        render_report(run_dir, main_metric=main_metric)
         if html is not None:
             from ragdoctor.report.html import render_html
 
-            content = render_html(run_dir)
+            content = render_html(run_dir, main_metric=main_metric)
             html.parent.mkdir(parents=True, exist_ok=True)
             html.write_text(content, encoding="utf-8")
-            typer.echo(f"\nHTML 报告已写入 {html}（单文件，双击即可打开）")
+            typer.echo(f"\nHTML 报告已写入 {html}（单文件零外部依赖，双击即可在浏览器打开）")
     except (*_ERROR_TYPES,) as e:
         _fail(e)
 
@@ -456,6 +475,59 @@ def agree(
         "\n注意：n=30 的 CI 宽度普遍超过 ±0.2，这个数字只用于说明 judge 达到可用水平，"
         "不足以支撑 judge 模型间比较或分域结论；分层样本上的 κ 不是总体 κ 的无偏估计。"
     )
+
+
+@app.command()
+def doctor(
+    ping: Annotated[bool, typer.Option("--ping", help="向已配置密钥的网关发起 /models 连通与鉴权实测")] = False,
+) -> None:
+    """环境、依赖、本地资产与 API Key 就绪自检（参考 AutoRAG / Flutter doctor）。"""
+    from ragdoctor.demo import run_doctor
+
+    try:
+        run_doctor(ping=ping)
+    except (*_ERROR_TYPES,) as e:
+        _fail(e)
+
+
+@app.command()
+def demo(
+    out: Annotated[Path, typer.Option(help="演示评测归档目录")] = Path("runs/demo"),
+    html: Annotated[Path, typer.Option(help="交互式单文件 HTML 体检报告输出路径")] = Path("runs/demo_report.html"),
+    live: Annotated[bool, typer.Option("--live", help="使用 .env 中的真实云端 API 跑 baseline,strong,visual")] = False,
+    pipelines: Annotated[str, typer.Option(help="--live 模式下的管线列表")] = "baseline,strong,visual",
+    open_browser: Annotated[bool, typer.Option("--open", help="生成后自动用系统浏览器打开 HTML 报告")] = False,
+) -> None:
+    """一键跑通 P1/P2/P3 四域评测演示（默认零 API Key 离线即跑，生成完整终端与交互式 HTML 报告）。"""
+    import webbrowser
+
+    from ragdoctor.core.api import ApiError
+    from ragdoctor.demo import _ensure_cdocrag_mini, run_offline_showcase
+    from ragdoctor.report.html import render_html
+    from ragdoctor.report.terminal import render_report
+
+    try:
+        if live:
+            ds_dir = _ensure_cdocrag_mini()
+            run(
+                docs=ds_dir,
+                qa=ds_dir / "qa.jsonl",
+                pipelines=pipelines,
+                out=out,
+                force=True,
+            )
+        else:
+            typer.echo("正在 CDocRAG-mini（8 份复杂中文 PDF · 40 道四域题）上运行 P1 / P2 / P3 三管线离线真实解析与检索评测...")
+            asyncio.run(run_offline_showcase(out_dir=out))
+        render_report(out)
+        content = render_html(out)
+        html.parent.mkdir(parents=True, exist_ok=True)
+        html.write_text(content, encoding="utf-8")
+        typer.secho(f"\n✔ 交互式单文件体检报告已生成：{html}", fg=typer.colors.GREEN)
+        if open_browser:
+            webbrowser.open(html.resolve().as_uri())
+    except (ApiError, *_ERROR_TYPES) as e:
+        _fail(e)
 
 
 if __name__ == "__main__":

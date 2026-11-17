@@ -1,0 +1,52 @@
+# 单 Key 混合检索管线示例：适合只有 Chat API Key（如 OpenCode Go 或 DeepSeek 官方）
+# 而没有独立 /embeddings 与 /rerank 端点的环境。
+#
+# 组件组合：
+# - 解析：pymupdf_struct（内置零依赖几何表格 + 标题识别）
+# - 切块：by_heading（章节对齐）
+# - 嵌入：local_ngram（本地 CPU 特征哈希向量，无需 API Key、无需 PyTorch）
+# - 检索：hybrid_rrf（本地稠密向量 + 中文 jieba/bigram BM25 混合 RRF 融合）
+# - 重排：llm_rerank（走同一个 Chat 接口做 Listwise 重排）
+# - 生成：opencode:deepseek-v4.1-flash（可改为 deepseek 官方或其他兼容网关）
+name: opencode-hybrid
+description: 零 Embedding Key 的本地混合检索 + Listwise LLM 重排 + OpenCode Go 生成
+
+parser:
+  name: pymupdf_struct
+
+chunker:
+  name: by_heading
+  params:
+    max_tokens: 512
+    min_tokens: 32
+    tokenizer: BAAI/bge-m3
+
+embedder:
+  name: local_ngram
+  params:
+    dim: 512
+
+retriever:
+  name: hybrid_rrf
+  params:
+    top_k: 10
+    rrf_k: 60
+
+reranker:
+  name: llm_rerank
+  params:
+    provider: opencode
+    base_url: https://opencode.ai/zen/go/v1
+    model: deepseek-v4.1-flash
+    api_key_env: OPENCODE_API_KEY
+    top_n: 5
+
+generator:
+  name: deepseek
+  params:
+    provider: opencode
+    base_url: https://opencode.ai/zen/go/v1
+    model: deepseek-v4.1-flash
+    api_key_env: OPENCODE_API_KEY
+    temperature: 0.0
+    max_tokens: 1024
