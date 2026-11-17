@@ -536,3 +536,22 @@ class TestDoctorAndDemoCLI:
         html = html_path.read_text(encoding="utf-8")
         assert 'src="http' not in html and 'href="http' not in html
         assert "按题横向对比" in html
+
+    def test_chat_offline_repl_switch_and_retry(self):
+        """测试交互式问答台：支持提问、查看命中片段、热切换管线重跑与退出。"""
+        script = (
+            "远航精密截至 2025 年末在职员工总数和研发工程技术人员分别是多少？\n"
+            "/hits\n"
+            "/switch visual\n"
+            "/retry\n"
+            "/quit\n"
+        )
+        res = cli_runner.invoke(app, ["chat", "--offline"], input=script)
+        assert res.exit_code == 0, res.output
+        assert "2,860" in res.output
+        assert "[visual] 回答" in res.output
+
+    def test_quickstart_template_option(self):
+        res = cli_runner.invoke(app, ["quickstart"], input="4\n")
+        assert res.exit_code == 0, res.output
+        assert "自定义 PDF 选型四步法" in res.output

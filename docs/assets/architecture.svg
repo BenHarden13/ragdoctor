@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 470" width="1120" height="470" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <linearGradient id="heroGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f2942"/>
+      <stop offset="100%" stop-color="#0f6ea8"/>
+    </linearGradient>
+    <linearGradient id="alignGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#0369a1"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0284c7"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1120" height="470" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Top Title Bar -->
+  <rect x="18" y="16" width="1084" height="44" rx="9" fill="url(#heroGrad)"/>
+  <text x="36" y="44" font-size="16" font-weight="700" fill="#ffffff">RAGDoctor 系统架构 · 从原始复杂 PDF 到可复现分域选型结论</text>
+  <text x="1082" y="43" font-size="12" fill="#bae6fd" text-anchor="end">Page-Aligned Cross-Modal Benchmark &amp; Diagnostic Engine</text>
+
+  <!-- Column 1: Inputs & GenQA -->
+  <rect x="20" y="76" width="196" height="374" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="118" y="102" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">① 输入语料与测试集</text>
+  <line x1="34" y1="112" x2="202" y2="112" stroke="#e2e8f0"/>
+
+  <rect x="34" y="124" width="168" height="122" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
+  <text x="118" y="146" font-size="12.5" font-weight="700" fill="#1e293b" text-anchor="middle">复杂中文 PDF 语料</text>
+  <text x="46" y="168" font-size="11.5" fill="#475569">• 纯文本公文 / 规章制度</text>
+  <text x="46" y="188" font-size="11.5" fill="#0369a1" font-weight="600">• 多栏跨列财报 / 台账表格</text>
+  <text x="46" y="208" font-size="11.5" fill="#b91c1c" font-weight="600">• 无文本层盖章扫描档案</text>
+  <text x="46" y="228" font-size="11.5" fill="#6d28d9" font-weight="600">• 工程数学公式 / 参数表</text>
+
+  <rect x="34" y="262" width="168" height="172" rx="8" fill="#f0f9ff" stroke="#7dd3fc"/>
+  <text x="118" y="284" font-size="12.5" font-weight="700" fill="#0369a1" text-anchor="middle">genqa 自动出题质控</text>
+  <text x="44" y="306" font-size="11" fill="#334155">1. 主页+邻页参考窗口配额出题</text>
+  <text x="44" y="326" font-size="11" fill="#334155">2. 规则层过滤泄漏与非自足题</text>
+  <text x="44" y="346" font-size="11" fill="#0f6ea8" font-weight="600">3. 逐字引文反推真实出处页码</text>
+  <text x="44" y="366" font-size="11" fill="#334155">4. Critic 审查 + Round-Trip 盲答</text>
+  <text x="44" y="386" font-size="11" fill="#334155">5. 冻结 qid 供人工筛改追踪</text>
+  <rect x="46" y="400" width="144" height="22" rx="5" fill="#0284c7"/>
+  <text x="118" y="415" font-size="11" font-weight="600" fill="#ffffff" text-anchor="middle">qa.jsonl (四域分桶标注)</text>
+
+  <!-- Arrows Col 1 -> Col 2 -->
+  <line x1="216" y1="152" x2="246" y2="152" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="216" y1="262" x2="246" y2="262" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="216" y1="374" x2="246" y2="374" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- Column 2: 3 Builtin Pluggable Pipelines -->
+  <rect x="250" y="76" width="352" height="374" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="426" y="102" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">② 可插拔多模态被测管线 (YAML 注册表驱动)</text>
+  <line x1="264" y1="112" x2="588" y2="112" stroke="#e2e8f0"/>
+
+  <!-- P1 -->
+  <rect x="264" y="124" width="324" height="94" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.2"/>
+  <rect x="264" y="124" width="324" height="25" rx="7" fill="#475569"/>
+  <text x="276" y="141" font-size="12" font-weight="700" fill="#ffffff">P1 baseline · 便宜纯文本基线</text>
+  <text x="578" y="141" font-size="11" fill="#e2e8f0" text-anchor="end">低成本对照组</text>
+  <text x="276" y="168" font-size="11.5" fill="#1e293b">PyMuPDF 纯文本 → 512 Token 滑窗 → bge-m3 稠密检索</text>
+  <text x="276" y="188" font-size="11.5" fill="#475569">无 Rerank → DeepSeek-V4-Flash 生成（带页码出处）</text>
+  <text x="276" y="207" font-size="10.5" fill="#dc2626">痛点：多栏表格行列拆散错位；扫描件提取为空 (parse_loss)</text>
+
+  <!-- P2 -->
+  <rect x="264" y="230" width="324" height="100" rx="8" fill="#f0fdf4" stroke="#4ade80" stroke-width="1.3"/>
+  <rect x="264" y="230" width="324" height="25" rx="7" fill="#15803d"/>
+  <text x="276" y="247" font-size="12" font-weight="700" fill="#ffffff">P2 strong · 结构化解析 + 混合检索重排</text>
+  <text x="578" y="247" font-size="11" fill="#dcfce7" text-anchor="end">表格/编号主力</text>
+  <text x="276" y="274" font-size="11.5" fill="#14532d">MinerU / PyMuPDFStruct(免GPU回退) → 标题层级切块</text>
+  <text x="276" y="294" font-size="11.5" fill="#14532d">bge-m3 + 中文 jieba/bigram BM25 (RRF 融合) → Rerank Top-5</text>
+  <text x="276" y="315" font-size="10.5" fill="#15803d" font-weight="600">优势：完整保留 `列 | 值` 同行结构 + 精确字面命中，浓缩上下文更省钱</text>
+
+  <!-- P3 -->
+  <rect x="264" y="342" width="324" height="96" rx="8" fill="#faf5ff" stroke="#c084fc" stroke-width="1.3"/>
+  <rect x="264" y="342" width="324" height="25" rx="7" fill="#6d28d9"/>
+  <text x="276" y="359" font-size="12" font-weight="700" fill="#ffffff">P3 visual · 整页图像渲染 + 视觉看图管线</text>
+  <text x="578" y="359" font-size="11" fill="#ede9fe" text-anchor="end">扫描件/复杂公式救星</text>
+  <text x="276" y="386" font-size="11.5" fill="#3b0764">PageImage 渲染 150dpi PNG → 单页单元 → VLM / ColQwen2.5</text>
+  <text x="276" y="406" font-size="11.5" fill="#3b0764">MaxSim 后期交互检索 → Qwen3-VL-32B 直接看原图回答</text>
+  <text x="276" y="426" font-size="10.5" fill="#6d28d9" font-weight="600">优势：零 OCR 级联误差，无文本层扫描件与图像公式框 parse_loss = 0%</text>
+
+  <!-- Column 3: Page-Aligned Bridge -->
+  <line x1="602" y1="170" x2="634" y2="235" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <line x1="602" y1="280" x2="634" y2="265" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <line x1="602" y1="390" x2="634" y2="295" stroke="#0284c7" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <rect x="638" y="138" width="112" height="254" rx="12" fill="url(#alignGrad)"/>
+  <text x="694" y="172" font-size="13" font-weight="700" fill="#ffffff" text-anchor="middle">③ 页级对齐</text>
+  <text x="694" y="191" font-size="11" fill="#e0f2fe" text-anchor="middle">核心方法论</text>
+  <line x1="652" y1="204" x2="736" y2="204" stroke="#7dd3fc"/>
+  <text x="694" y="228" font-size="11" fill="#ffffff" text-anchor="middle">跨页文本块</text>
+  <text x="694" y="245" font-size="11" fill="#bae6fd" text-anchor="middle">MaxP 首次定序</text>
+  <text x="694" y="268" font-size="13" font-weight="700" fill="#fde047" text-anchor="middle">＋</text>
+  <text x="694" y="290" font-size="11" fill="#ffffff" text-anchor="middle">单页 PNG 图像</text>
+  <text x="694" y="312" font-size="12" font-weight="700" fill="#fde047" text-anchor="middle">↓ 统一映射</text>
+  <rect x="648" y="324" width="92" height="48" rx="6" fill="#082f49"/>
+  <text x="694" y="344" font-size="11" font-weight="700" fill="#38bdf8" text-anchor="middle">(doc, page)</text>
+  <text x="694" y="361" font-size="10.5" fill="#e0f2fe" text-anchor="middle">1-Based 有序集</text>
+
+  <!-- Arrow Col 3 -> Col 4 -->
+  <line x1="750" y1="265" x2="782" y2="265" stroke="#0284c7" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <!-- Column 4: 3-Layer Evaluation + Dashboard -->
+  <rect x="786" y="76" width="314" height="374" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="943" y="102" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="middle">④ 三层评测判分 · 统计检验 · 诊断看板</text>
+  <line x1="800" y1="112" x2="1086" y2="112" stroke="#e2e8f0"/>
+
+  <rect x="800" y="124" width="286" height="68" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="812" y="144" font-size="12" font-weight="700" fill="#0f172a">检索层 (trec_eval 逐位对齐)</text>
+  <text x="812" y="163" font-size="11" fill="#475569">nDCG@10 ★ (唯一预注册主指标) · Page-Recall@5 · Hit@k</text>
+  <text x="812" y="180" font-size="11" fill="#64748b">配对随机化置换检验 + Holm 多重比较校正 · Wilson CI</text>
+
+  <rect x="800" y="202" width="286" height="76" rx="7" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="812" y="222" font-size="12" font-weight="700" fill="#0f172a">判分层 (跨家族 GLM-5.3 独立裁判 · J12)</text>
+  <text x="812" y="241" font-size="11" fill="#475569">正确性四档枚举 + 中文六条数值规则（百分比≠百分点）</text>
+  <text x="812" y="258" font-size="11" fill="#475569">两阶段断言忠实度 (F14 代理评估) + agree 人工盲标 κ</text>
+
+  <rect x="800" y="288" width="286" height="68" rx="7" fill="#fffbeb" stroke="#fcd34d"/>
+  <text x="812" y="308" font-size="12" font-weight="700" fill="#92400e">三层失败归因 + 双口径成本账本</text>
+  <text x="812" y="327" font-size="11" fill="#78350f">1 − 正确率 ≡ 解析丢失 + 排序丢失 + 命中仍答错 (PRL)</text>
+  <text x="812" y="344" font-size="11" fill="#78350f">list 冷启动生产价 / billed 真实账单 / if_paid 影子价</text>
+
+  <rect x="800" y="368" width="286" height="68" rx="8" fill="#0f2942"/>
+  <text x="943" y="392" font-size="12.5" font-weight="700" fill="#ffffff" text-anchor="middle">📊 单文件零 CDN 交互式 HTML 体检报告</text>
+  <text x="943" y="411" font-size="11" fill="#bae6fd" text-anchor="middle">分域胜负卡 · 归因堆叠图 · 帕累托图 · 按题三管线并排对比</text>
+  <text x="943" y="427" font-size="10.5" fill="#7dd3fc" text-anchor="middle">+ DiskCache 内容哈希全链路缓存 + manifest.json 溯源卡</text>
+</svg>

@@ -1,0 +1,194 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 680" width="1120" height="680" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <linearGradient id="hero" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f2942"/>
+      <stop offset="100%" stop-color="#0f6ea8"/>
+    </linearGradient>
+    <filter id="shadow" x="-2%" y="-2%" width="104%" height="106%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0f172a" flood-opacity="0.07"/>
+    </filter>
+  </defs>
+
+  <!-- Browser Window Frame -->
+  <rect x="6" y="6" width="1108" height="668" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" filter="url(#shadow)"/>
+  <rect x="6" y="6" width="1108" height="36" rx="14" fill="#e2e8f0"/>
+  <rect x="6" y="26" width="1108" height="16" fill="#e2e8f0"/>
+  <circle cx="28" cy="24" r="6" fill="#ef4444"/>
+  <circle cx="48" cy="24" r="6" fill="#f59e0b"/>
+  <circle cx="68" cy="24" r="6" fill="#22c55e"/>
+  <rect x="96" y="13" width="640" height="22" rx="6" fill="#ffffff"/>
+  <text x="110" y="28" font-size="11.5" fill="#64748b">file:///.../ragdoctor/runs/demo_report.html  （单文件零 CDN · 离线双击即开）</text>
+
+  <!-- Hero Banner -->
+  <rect x="28" y="56" width="1064" height="68" rx="10" fill="url(#hero)"/>
+  <text x="48" y="86" font-size="19" font-weight="700" fill="#ffffff">RAGDoctor 分域体检报告 · CDocRAG-mini 四域实测看板</text>
+  <text x="48" y="108" font-size="12" fill="#bae6fd">runs/demo · 8 份复杂中文 PDF (38 页) × 40 道分域标注题 · ragdoctor v1.0.0 · 口径 metric-v1 / cost-v1</text>
+
+  <!-- KPI Row -->
+  <g transform="translate(28, 136)">
+    <rect x="0" y="0" width="196" height="58" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+    <text x="14" y="21" font-size="11.5" fill="#64748b">评测题数 (四域均衡)</text>
+    <text x="14" y="45" font-size="18" font-weight="700" fill="#0f172a">40 题 (每域 n=10)</text>
+
+    <rect x="210" y="0" width="248" height="58" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+    <text x="224" y="21" font-size="11.5" fill="#64748b">参评管线</text>
+    <text x="224" y="45" font-size="16" font-weight="700" fill="#0f6ea8">baseline / strong / visual</text>
+
+    <rect x="472" y="0" width="204" height="58" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+    <text x="486" y="21" font-size="11.5" fill="#64748b">预注册唯一主指标</text>
+    <text x="486" y="45" font-size="17" font-weight="700" fill="#0f172a">nDCG@10 ★</text>
+
+    <rect x="690" y="0" width="200" height="58" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+    <text x="704" y="21" font-size="11.5" fill="#64748b">跨家族独立裁判 (J12)</text>
+    <text x="704" y="45" font-size="15" font-weight="700" fill="#0f172a">zai-org/GLM-5.3</text>
+
+    <rect x="904" y="0" width="160" height="58" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+    <text x="918" y="21" font-size="11.5" fill="#64748b">检索截断 k</text>
+    <text x="918" y="45" font-size="17" font-weight="700" fill="#0f172a">1, 3, 5, 10</text>
+  </g>
+
+  <!-- Section: 4 Domain Winner Cards -->
+  <rect x="28" y="208" width="4" height="18" fill="#0f6ea8"/>
+  <text x="40" y="222" font-size="14.5" font-weight="700" fill="#0f172a">结论 · 分域选型建议（Holm 校正配对随机化检验）</text>
+
+  <g transform="translate(28, 232)">
+    <!-- Plain Text -->
+    <rect x="0" y="0" width="254" height="74" rx="9" fill="#ffffff" stroke="#e2e8f0"/>
+    <text x="14" y="24" font-size="13" font-weight="700" fill="#0f172a">纯文本 (n=10)</text>
+    <rect x="176" y="10" width="64" height="20" rx="10" fill="#e0f2fe"/>
+    <text x="208" y="24" font-size="11" font-weight="600" fill="#0f6ea8" text-anchor="middle">无显著差</text>
+    <text x="14" y="46" font-size="11.5" fill="#334155">三线正确率均达 95%，未见显著差异</text>
+    <text x="14" y="63" font-size="11" fill="#64748b">选型：便宜基线 baseline 足够好用</text>
+
+    <!-- Table -->
+    <rect x="270" y="0" width="254" height="74" rx="9" fill="#ffffff" stroke="#86efac" stroke-width="1.3"/>
+    <text x="284" y="24" font-size="13" font-weight="700" fill="#0f172a">多栏表格 (n=10)</text>
+    <rect x="446" y="10" width="64" height="20" rx="10" fill="#dcfce7"/>
+    <text x="478" y="24" font-size="11" font-weight="600" fill="#15803d" text-anchor="middle">显著领先</text>
+    <text x="284" y="46" font-size="11.5" fill="#14532d" font-weight="600">strong 领先 baseline +41 点 (p=0.002)</text>
+    <text x="284" y="63" font-size="11" fill="#15803d">正确率 0% → 100%，单问成本反降 40%</text>
+
+    <!-- Scan -->
+    <rect x="540" y="0" width="254" height="74" rx="9" fill="#ffffff" stroke="#c084fc" stroke-width="1.3"/>
+    <text x="554" y="24" font-size="13" font-weight="700" fill="#0f172a">盖章扫描件 (n=10)</text>
+    <rect x="716" y="10" width="64" height="20" rx="10" fill="#ede9fe"/>
+    <text x="748" y="24" font-size="11" font-weight="600" fill="#6d28d9" text-anchor="middle">唯一可用</text>
+    <text x="554" y="46" font-size="11.5" fill="#3b0764" font-weight="600">visual 领先 +100 点 (p=0.002)</text>
+    <text x="554" y="63" font-size="11" fill="#6d28d9">P1/P2 解析全丢 (0%)，唯视觉管线可解</text>
+
+    <!-- Formula -->
+    <rect x="810" y="0" width="254" height="74" rx="9" fill="#ffffff" stroke="#86efac" stroke-width="1.3"/>
+    <text x="824" y="24" font-size="13" font-weight="700" fill="#0f172a">数学公式 (n=10)</text>
+    <rect x="986" y="10" width="64" height="20" rx="10" fill="#dcfce7"/>
+    <text x="1018" y="24" font-size="11" font-weight="600" fill="#15803d" text-anchor="middle">显著领先</text>
+    <text x="824" y="46" font-size="11.5" fill="#14532d" font-weight="600">strong / visual 领先 +34 点 (p=0.008)</text>
+    <text x="824" y="63" font-size="11" fill="#475569">含图像化公式框时 visual 正确率 100%</text>
+  </g>
+
+  <!-- Bottom Split: Left = Failure Attribution Bars | Right = Cost vs Accuracy Pareto -->
+  <!-- Left Box: Failure Attribution -->
+  <rect x="28" y="322" width="596" height="332" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="46" y="348" font-size="14" font-weight="700" fill="#0f172a">失败归因三分解（1 − 正确率 ≡ 解析丢失 + 排序丢失 + 命中仍答错）</text>
+
+  <!-- Bar 1: baseline -->
+  <text x="46" y="388" font-size="13" font-weight="700" fill="#1e293b">baseline</text>
+  <rect x="122" y="372" width="136" height="24" rx="3" fill="#15803d"/>
+  <text x="190" y="388" font-size="11.5" font-weight="600" fill="#fff" text-anchor="middle">正确 39%</text>
+  <rect x="259" y="372" width="88" height="24" fill="#dc2626"/>
+  <text x="303" y="388" font-size="11.5" font-weight="600" fill="#fff" text-anchor="middle">解析 25%</text>
+  <rect x="348" y="372" width="126" height="24" rx="3" fill="#7c3aed"/>
+  <text x="411" y="388" font-size="11.5" font-weight="600" fill="#fff" text-anchor="middle">命中答错 36%</text>
+  <text x="484" y="388" font-size="11.5" fill="#64748b">表格拆碎 + 扫描盲区</text>
+
+  <!-- Bar 2: strong -->
+  <text x="46" y="432" font-size="13" font-weight="700" fill="#1e293b">strong</text>
+  <rect x="122" y="416" width="224" height="24" rx="3" fill="#15803d"/>
+  <text x="234" y="432" font-size="11.5" font-weight="600" fill="#fff" text-anchor="middle">正确 64%</text>
+  <rect x="347" y="416" width="88" height="24" fill="#dc2626"/>
+  <text x="391" y="432" font-size="11.5" font-weight="600" fill="#fff" text-anchor="middle">解析 25%</text>
+  <rect x="436" y="416" width="38" height="24" rx="3" fill="#7c3aed"/>
+  <text x="455" y="432" font-size="11" font-weight="600" fill="#fff" text-anchor="middle">11%</text>
+  <text x="484" y="432" font-size="11.5" fill="#15803d" font-weight="600">表格全解，仅剩扫描页</text>
+
+  <!-- Bar 3: visual -->
+  <text x="46" y="476" font-size="13" font-weight="700" fill="#1e293b">visual</text>
+  <rect x="122" y="460" width="322" height="24" rx="3" fill="#15803d"/>
+  <text x="283" y="476" font-size="11.5" font-weight="600" fill="#fff" text-anchor="middle">正确 92% (parse_loss = 0%)</text>
+  <rect x="445" y="460" width="29" height="24" rx="3" fill="#7c3aed"/>
+  <text x="484" y="476" font-size="11.5" fill="#6d28d9" font-weight="600">全模态覆盖无死角</text>
+
+  <!-- Legend -->
+  <text x="46" y="510" font-size="11" fill="#64748b">
+    <tspan fill="#15803d">■</tspan> 正确率　
+    <tspan fill="#dc2626">■</tspan> 解析丢失 parse_loss（换解析/上视觉）　
+    <tspan fill="#d97706">■</tspan> 排序丢失 rank_loss　
+    <tspan fill="#7c3aed">■</tspan> 命中仍答错 PRL
+  </text>
+
+  <!-- Mini Holm Matrix inside Left Box -->
+  <line x1="44" y1="524" x2="606" y2="524" stroke="#e2e8f0"/>
+  <text x="46" y="546" font-size="12.5" font-weight="700" fill="#0f172a">主指标 nDCG@10 ★ 分域矩阵（百分制）</text>
+  <rect x="46" y="556" width="560" height="24" fill="#f1f5f9"/>
+  <text x="58" y="572" font-size="11.5" font-weight="600" fill="#334155">管线</text>
+  <text x="195" y="572" font-size="11.5" font-weight="600" fill="#334155" text-anchor="end">纯文本</text>
+  <text x="295" y="572" font-size="11.5" font-weight="600" fill="#334155" text-anchor="end">多栏表格</text>
+  <text x="395" y="572" font-size="11.5" font-weight="600" fill="#334155" text-anchor="end">扫描件</text>
+  <text x="495" y="572" font-size="11.5" font-weight="600" fill="#334155" text-anchor="end">公式</text>
+  <text x="590" y="572" font-size="11.5" font-weight="600" fill="#334155" text-anchor="end">总体</text>
+
+  <text x="58" y="596" font-size="11.5" font-weight="600" fill="#475569">baseline</text>
+  <text x="195" y="596" font-size="11.5" fill="#334155" text-anchor="end">80</text>
+  <text x="295" y="596" font-size="11.5" fill="#334155" text-anchor="end">59</text>
+  <text x="395" y="596" font-size="11.5" fill="#dc2626" text-anchor="end">0</text>
+  <text x="495" y="596" font-size="11.5" fill="#334155" text-anchor="end">66</text>
+  <text x="590" y="596" font-size="11.5" fill="#334155" text-anchor="end">51</text>
+
+  <text x="58" y="618" font-size="11.5" font-weight="700" fill="#0f172a">strong</text>
+  <text x="195" y="618" font-size="11.5" fill="#334155" text-anchor="end">100 +20</text>
+  <text x="295" y="618" font-size="11.5" font-weight="700" fill="#15803d" text-anchor="end">100 +41 ▲</text>
+  <text x="395" y="618" font-size="11.5" fill="#dc2626" text-anchor="end">0 +0</text>
+  <text x="495" y="618" font-size="11.5" font-weight="700" fill="#15803d" text-anchor="end">100 +34 ▲</text>
+  <text x="590" y="618" font-size="11.5" font-weight="700" fill="#15803d" text-anchor="end">75 +24 ▲</text>
+
+  <text x="58" y="640" font-size="11.5" font-weight="700" fill="#0f172a">visual</text>
+  <text x="195" y="640" font-size="11.5" fill="#334155" text-anchor="end">100 +20</text>
+  <text x="295" y="640" font-size="11.5" font-weight="700" fill="#15803d" text-anchor="end">100 +41 ▲</text>
+  <text x="395" y="640" font-size="11.5" font-weight="700" fill="#15803d" text-anchor="end">100 +100 ▲</text>
+  <text x="495" y="640" font-size="11.5" font-weight="700" fill="#15803d" text-anchor="end">100 +34 ▲</text>
+  <text x="590" y="640" font-size="11.5" font-weight="700" fill="#15803d" text-anchor="end">100 +49 ▲</text>
+
+  <!-- Right Box: Cost vs Quality Pareto Scatter -->
+  <rect x="640" y="322" width="452" height="332" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="658" y="348" font-size="14" font-weight="700" fill="#0f172a">成本 vs 正确率帕累托前沿（越靠左上性价比越高）</text>
+
+  <!-- Plot Area -->
+  <line x1="698" y1="380" x2="1064" y2="380" stroke="#f1f5f9" stroke-dasharray="4,4"/>
+  <text x="690" y="384" font-size="11" fill="#64748b" text-anchor="end">100%</text>
+  <line x1="698" y1="475" x2="1064" y2="475" stroke="#f1f5f9" stroke-dasharray="4,4"/>
+  <text x="690" y="479" font-size="11" fill="#64748b" text-anchor="end">50%</text>
+  <line x1="698" y1="570" x2="1064" y2="570" stroke="#cbd5e1"/>
+  <text x="690" y="574" font-size="11" fill="#64748b" text-anchor="end">0%</text>
+  <line x1="698" y1="368" x2="698" y2="570" stroke="#cbd5e1"/>
+
+  <!-- Pareto Frontier Dashed Curve -->
+  <polyline fill="none" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5,4" points="748,448 1005,395"/>
+
+  <!-- Point: strong (cost=0.0021, acc=64%) -->
+  <circle cx="748" cy="448" r="8" fill="#15803d"/>
+  <text x="748" y="433" font-size="12.5" font-weight="700" fill="#15803d" text-anchor="middle">strong (¥0.0021/题 · 64%)</text>
+  <text x="748" y="468" font-size="10.5" fill="#15803d" text-anchor="middle">Rerank 浓缩上下文最省钱</text>
+
+  <!-- Point: baseline (cost=0.0035, acc=39%) -->
+  <circle cx="842" cy="496" r="8" fill="#0f6ea8"/>
+  <text x="842" y="518" font-size="12.5" font-weight="700" fill="#0f6ea8" text-anchor="middle">baseline (¥0.0035/题 · 39%)</text>
+  <text x="842" y="534" font-size="10.5" fill="#64748b" text-anchor="middle">被 strong 帕累托支配</text>
+
+  <!-- Point: visual (cost=0.0063, acc=92%) -->
+  <circle cx="1005" cy="395" r="8" fill="#6d28d9"/>
+  <text x="985" y="380" font-size="12.5" font-weight="700" fill="#6d28d9" text-anchor="middle">visual (¥0.0063/题 · 92%)</text>
+  <text x="985" y="416" font-size="10.5" fill="#6d28d9" text-anchor="middle">高预算/扫描件最优</text>
+
+  <text x="880" y="600" font-size="11.5" fill="#64748b" text-anchor="middle">单问冷启动标准成本 list 价（元/题，越左越便宜 →）</text>
+  <rect x="658" y="614" width="414" height="26" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="865" y="631" font-size="11" fill="#475569" text-anchor="middle">发现：strong 因 Rerank Top-5 截断比 baseline Top-10 更省生成 Token，实现降本增效</text>
+</svg>

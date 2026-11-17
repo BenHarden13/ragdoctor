@@ -463,18 +463,10 @@ def _load_or_fallback_tokenizer():
     return _SimpleCharTokenizer()
 
 
-async def run_offline_showcase(
-    *,
-    docs_dir: Path | None = None,
-    qa_path: Path | None = None,
-    out_dir: Path = Path("runs/demo"),
-) -> Path:
-    """零 API Key 离线跑通 P1/P2/P3 三管线全流程评测并落盘标准归档。"""
-    if docs_dir is None or qa_path is None:
-        ds = _ensure_cdocrag_mini()
-        docs_dir = ds
-        qa_path = ds / "qa.jsonl"
-
+def build_offline_demo_pipelines(
+    docs_dir: Path, cache_dir: Path | None = None
+) -> dict[str, Pipeline]:
+    """构建三条无需 API Key 即可真实解析与检索 PDF 的管线字典（baseline / strong / visual）。"""
     sidecar_path = docs_dir / "visual_ground_truth.json"
     sidecar = (
         json.loads(sidecar_path.read_text(encoding="utf-8"))
@@ -482,7 +474,7 @@ async def run_offline_showcase(
         else {}
     )
     tok = _load_or_fallback_tokenizer()
-    cache_dir = out_dir / ".page_cache"
+    img_cache = cache_dir or (REPO_ROOT / ".ragdoctor_cache" / "demo_pages")
 
     p1 = Pipeline(
         config=PipelineConfig(
@@ -530,19 +522,33 @@ async def run_offline_showcase(
             retriever=ComponentConfig(name="maxsim", params={"top_k": 4}),
             generator=ComponentConfig(name="vlm", params={"model": "Qwen/Qwen3-VL-32B-Instruct", "provider": "siliconflow"}),
         ),
-        parser=PageImageParser(dpi=120, cache_dir=cache_dir),
+        parser=PageImageParser(dpi=120, cache_dir=img_cache),
         chunker=ByPageChunker(image_tokens_estimate=780),
         embedder=_VisualSidecarEmbedder(sidecar, docs_dir),
         retriever=MaxSimRetriever(top_k=4),
         generator=_GroundedDemoGenerator(visual=True, model="Qwen/Qwen3-VL-32B-Instruct"),
     )
+    return {"baseline": p1, "strong": p2, "visual": p3}
 
+
+async def run_offline_showcase(
+    *,
+    docs_dir: Path | None = None,
+    qa_path: Path | None = None,
+    out_dir: Path = Path("runs/demo"),
+) -> Path:
+    """零 API Key 离线跑通 P1/P2/P3 三管线全流程评测并落盘标准归档。"""
+    if docs_dir is None or qa_path is None:
+        ds = _ensure_cdocrag_mini()
+        docs_dir = ds
+        qa_path = ds / "qa.jsonl"
+
+    pipes_map = build_offline_demo_pipelines(docs_dir, cache_dir=out_dir / ".page_cache")
     queries = load_qa(qa_path)
     prices = load_prices()
-    # 给离线确定性评分器补一条 0 元价格项避免无关噪声
     judge = _DeterministicRubricJudge()
     await run_suite(
-        [p1, p2, p3],
+        [pipes_map["baseline"], pipes_map["strong"], pipes_map["visual"]],
         queries,
         docs_dir,
         out_dir,
@@ -553,9 +559,135 @@ async def run_offline_showcase(
         concurrency=8,
         force=True,
     )
-    # 在 manifest 诚实标记离线演示口径，绝不混淆真机榜单
     manifest_path = out_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["demo_offline_mode"] = True
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return out_dir
+
+
+async def run_interactive_chat(
+    *,
+    docs_dir: Path,
+    pipeline_name: str = "strong",
+    offline: bool = False,
+    console: Console | None = None,
+) -> None:
+    """索引一次、连续问答的交互式诊断台（支持 /switch 热切换管线、/retry 重问、/hits 查看片段）。"""
+    from rich.panel import Panel
+
+    from ragdoctor.core.config import load_pipeline
+    from ragdoctor.pipeline import build_pipeline
+
+    load_env_file()
+    console = console or Console()
+    indexed_pipes: dict[str, Pipeline] = {}
+    offline_pool = build_offline_demo_pipelines(docs_dir) if offline else {}
+
+    async def get_pipe(name: str) -> Pipeline:
+        if name in indexed_pipes:
+            return indexed_pipes[name]
+        if offline:
+            if name not in offline_pool:
+                raise ValueError(f"离线模式可选管线: {list(offline_pool)}")
+            pipe = offline_pool[name]
+        else:
+            pipe = build_pipeline(load_pipeline(name))
+        idx = await pipe.index(docs_dir)
+        indexed_pipes[name] = pipe
+        console.print(
+            f"[green]✔ 已建立 \\[{name}] 索引[/green]：{len(idx.docs)} 份 PDF / {idx.total_pages} 页 "
+            f"→ {idx.total_chunks} 个单元（耗时 {idx.latency_ms['total']:.0f}ms）"
+        )
+        return pipe
+
+    current = pipeline_name
+    pipe = await get_pipe(current)
+    mode_tag = "离线零Key模式" if offline else "云端API模式"
+    console.print(
+        Panel(
+            f"当前目录：[cyan]{docs_dir}[/cyan] · 当前管线：[bold green]{current}[/bold green]（{mode_tag}）\n"
+            "内置快捷指令：\n"
+            "  • [cyan]/switch baseline|strong|visual[/cyan]  热切换管线（同一问题直接横向对比！）\n"
+            "  • [cyan]/retry[/cyan]                         用当前管线重跑上一条问题\n"
+            "  • [cyan]/hits[/cyan]                          展开上一题检索命中的原始片段内容\n"
+            "  • [cyan]/samples[/cyan]                       列出当前语料推荐测试问题\n"
+            "  • [cyan]/quit[/cyan]                          退出交互问答台",
+            title="RAGDoctor 交互式诊断问答台 (chat)",
+            border_style="cyan",
+        )
+    )
+
+    last_question = ""
+    last_record = None
+    while True:
+        try:
+            raw = input(f"\n[{current}] 提问 > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            console.print("\n已退出问答台。")
+            break
+        if not raw:
+            continue
+        if raw in ("/quit", "/exit", "exit", "quit"):
+            console.print("已退出问答台。")
+            break
+        if raw == "/samples":
+            qa_file = docs_dir / "qa.jsonl"
+            if qa_file.is_file():
+                sample_qs = load_qa(qa_file)[:6]
+                for sq in sample_qs:
+                    console.print(f"  [{sq.meta.get('type', '?')}] {sq.question}")
+            else:
+                console.print("  示例：2024 年公司研发费用同比增长多少？")
+            continue
+        if raw.startswith("/switch"):
+            parts = raw.split(maxsplit=1)
+            if len(parts) < 2:
+                console.print("[yellow]用法：/switch baseline | strong | visual[/yellow]")
+                continue
+            target = parts[1].strip()
+            try:
+                pipe = await get_pipe(target)
+                current = target
+            except Exception as e:
+                console.print(f"[red]切换失败：{e}[/red]")
+            continue
+        if raw == "/hits":
+            if last_record is None:
+                console.print("[yellow]尚无上一条问答记录。[/yellow]")
+                continue
+            for h in last_record.retrieval.hits[:5]:
+                snippet = (
+                    h.chunk.text
+                    or str(h.chunk.meta.get("visual_caption") or "[页面图像 PNG]")
+                )[:220].replace("\n", " ")
+                console.print(
+                    f"  [bold]#{h.rank}[/bold] 《{h.chunk.doc_id}》第 {h.chunk.pages} 页 (score={h.score:.3f})：{snippet}"
+                )
+            continue
+        if raw == "/retry":
+            if not last_question:
+                console.print("[yellow]尚无上一条问题可重跑。[/yellow]")
+                continue
+            question = last_question
+        else:
+            question = raw
+            last_question = question
+
+        try:
+            rec = await pipe.ask(question)
+            last_record = rec
+            pages_str = "；".join(
+                f"《{ev.doc}》第 {ev.page} 页" for ev in rec.retrieval.page_hits()[:5]
+            ) or "（无命中页）"
+            console.print(
+                Panel(
+                    f"{rec.answer}\n\n[dim]出处页 Top5：{pages_str}\n"
+                    f"阶段耗时：检索 {rec.latency_ms.get('retrieve', 0):.0f}ms · "
+                    f"生成 {rec.latency_ms.get('generate', 0):.0f}ms · 总计 {rec.latency_ms.get('total', 0):.0f}ms[/dim]",
+                    title=f"\\[{current}] 回答",
+                    border_style="green" if "无法回答" not in rec.answer else "yellow",
+                )
+            )
+        except Exception as e:
+            console.print(f"[red]问答出错：{e}[/red]")

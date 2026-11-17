@@ -530,5 +530,59 @@ def demo(
         _fail(e)
 
 
+@app.command()
+def chat(
+    docs: Annotated[Path, typer.Option(help="PDF 文档目录（默认用 CDocRAG-mini 四域数据集）")] = Path("datasets/cdocrag-mini"),
+    pipeline: Annotated[str, typer.Option(help="初始管线名或 YAML 路径")] = "strong",
+    offline: Annotated[bool, typer.Option("--offline", help="零 API Key 离线体验模式（支持 /switch 热切 baseline/strong/visual）")] = False,
+) -> None:
+    """交互式连续问答台（REPL）：索引一次连续追问，支持 /switch 热切换三条管线横向比对。"""
+    from ragdoctor.core.api import ApiError
+    from ragdoctor.demo import _ensure_cdocrag_mini, run_interactive_chat
+
+    try:
+        if docs == Path("datasets/cdocrag-mini"):
+            docs = _ensure_cdocrag_mini()
+        asyncio.run(run_interactive_chat(docs_dir=docs, pipeline_name=pipeline, offline=offline))
+    except (ApiError, *_ERROR_TYPES) as e:
+        _fail(e)
+
+
+@app.command()
+def quickstart() -> None:
+    """新手交互式引导向导：免记命令参数，按数字键一步直达演示看板、交互问答或环境自检。"""
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.prompt import Prompt
+
+    console = Console()
+    console.print(
+        Panel(
+            "[bold cyan]RAGDoctor · 中文复杂文档 RAG 评测与管线选型系统[/bold cyan]\n\n"
+            "  [bold]1[/bold] · 跑一遍四域三管线对比演示并打开交互式网页看板（零 API Key · 5 秒完成）\n"
+            "  [bold]2[/bold] · 进入交互式连续问答台 REPL（索引一次，支持 [cyan]/switch[/cyan] 实时切换 P1/P2/P3）\n"
+            "  [bold]3[/bold] · 环境依赖与云端 API 密钥/账户余额实测体检（[cyan]doctor --ping[/cyan]）\n"
+            "  [bold]4[/bold] · 查看评测自定义 PDF 目录的四步标准命令模板",
+            title="快速上手向导 (quickstart)",
+            border_style="cyan",
+        )
+    )
+    choice = Prompt.ask("请选择操作编号", choices=["1", "2", "3", "4"], default="1")
+    if choice == "1":
+        demo(open_browser=True)
+    elif choice == "2":
+        chat(offline=True)
+    elif choice == "3":
+        doctor(ping=True)
+    else:
+        console.print(
+            "\n[bold]自定义 PDF 选型四步法：[/bold]\n"
+            "  1) 准备密钥：复制 [cyan].env.example[/cyan] 为 [cyan].env[/cyan]，填入 [cyan]SILICONFLOW_API_KEY[/cyan]\n"
+            "  2) 合成测试集：[cyan]uv run ragdoctor genqa --docs ./my_pdfs --out my_qa.jsonl[/cyan]\n"
+            "  3) 多管线评测：[cyan]uv run ragdoctor run --docs ./my_pdfs --qa my_qa.jsonl --pipelines baseline,strong,visual --out runs/my_exp[/cyan]\n"
+            "  4) 导出看板：  [cyan]uv run ragdoctor report runs/my_exp --html runs/my_exp/report.html[/cyan]\n"
+        )
+
+
 if __name__ == "__main__":
     app()
