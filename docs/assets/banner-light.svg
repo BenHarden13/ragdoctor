@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 184" width="880" height="184" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <linearGradient id="iconBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b2545"/>
+      <stop offset="55%" stop-color="#0f6ea8"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="pillBg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0f6ea8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card Container -->
+  <rect x="2" y="2" width="876" height="180" rx="20" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  <rect x="2" y="2" width="876" height="6" rx="3" fill="url(#pillBg)"/>
+
+  <!-- Brand Icon -->
+  <g transform="translate(34, 32)">
+    <rect x="0" y="0" width="120" height="120" rx="26" fill="url(#iconBg)"/>
+    <!-- Back Page Layer -->
+    <rect x="30" y="18" width="64" height="80" rx="8" fill="#38bdf8" fill-opacity="0.25"/>
+    <!-- Front PDF Document -->
+    <rect x="22" y="24" width="66" height="80" rx="8" fill="#ffffff"/>
+    <!-- PDF Header Bar -->
+    <rect x="30" y="34" width="32" height="6" rx="3" fill="#0f2942"/>
+    <!-- Diagnostic Metric Bars inside Document -->
+    <rect x="30" y="47" width="50" height="6" rx="3" fill="#cbd5e1"/>
+    <rect x="30" y="47" width="24" height="6" rx="3" fill="#64748b"/>
+    <rect x="30" y="59" width="50" height="6" rx="3" fill="#dcfce7"/>
+    <rect x="30" y="59" width="39" height="6" rx="3" fill="#16a34a"/>
+    <rect x="30" y="71" width="50" height="6" rx="3" fill="#ede9fe"/>
+    <rect x="30" y="71" width="47" height="6" rx="3" fill="#7c3aed"/>
+    <!-- ECG / Diagnostic Pulse Wave -->
+    <polyline fill="none" stroke="#0284c7" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"
+      points="28,90 42,90 47,82 53,97 59,85 64,90 80,90"/>
+    <!-- Diagnostic Badge Circle -->
+    <circle cx="88" cy="88" r="20" fill="#0f2942" stroke="#ffffff" stroke-width="3"/>
+    <path d="M 88 79 L 88 97 M 79 88 L 97 88" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
+  </g>
+
+  <!-- Wordmark + Version Pill -->
+  <text x="180" y="74" font-size="44" font-weight="800" fill="#0f172a" letter-spacing="-0.8">RAGDoctor</text>
+  <rect x="424" y="47" width="178" height="28" rx="14" fill="#f0f9ff" stroke="#bae6fd" stroke-width="1.2"/>
+  <text x="513" y="65" font-size="12.5" font-weight="700" fill="#0369a1" text-anchor="middle">v1.0 · PDF Benchmark</text>
+
+  <!-- Tagline -->
+  <text x="182" y="108" font-size="16.5" font-weight="600" fill="#334155">面向中文复杂文档的端到端 RAG 评测基准与管线选型系统</text>
+
+  <!-- 4 Domain Feature Pills -->
+  <g transform="translate(182, 126)" font-size="12.5" font-weight="600">
+    <rect x="0" y="0" width="124" height="28" rx="8" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <circle cx="16" cy="14" r="4.5" fill="#475569"/>
+    <text x="27" y="18.5" fill="#334155">纯文本制度规程</text>
+
+    <rect x="136" y="0" width="136" height="28" rx="8" fill="#f0fdf4" stroke="#86efac"/>
+    <circle cx="152" cy="14" r="4.5" fill="#16a34a"/>
+    <text x="163" y="18.5" fill="#15803d">多栏跨列财报台账</text>
+
+    <rect x="284" y="0" width="148" height="28" rx="8" fill="#faf5ff" stroke="#d8b4fe"/>
+    <circle cx="300" cy="14" r="4.5" fill="#7c3aed"/>
+    <text x="311" y="18.5" fill="#6d28d9">无文本层盖章扫描件</text>
+
+    <rect x="444" y="0" width="136" height="28" rx="8" fill="#eff6ff" stroke="#93c5fd"/>
+    <circle cx="460" cy="14" r="4.5" fill="#0284c7"/>
+    <text x="471" y="18.5" fill="#0369a1">工程数学公式参数</text>
+  </g>
+</svg>

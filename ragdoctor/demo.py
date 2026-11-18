@@ -313,25 +313,36 @@ class _GroundedDemoGenerator:
             if not source_text.strip():
                 continue
             lines = [ln.strip() for ln in source_text.splitlines() if ln.strip()]
-            line_hits: list[tuple[float, int, str]] = []
+            line_hits: list[tuple[float, int, set[int], str]] = []
             for i, line in enumerate(lines):
                 # 连续正文段允许相邻两句合并；列流拆碎的短单元格（长度 < 16 且不含 | / ：）禁止跨行乱拼
                 window = line
+                span = {i}
                 if "|" not in line and (len(line) >= 16 or "：" in line) and i + 1 < len(lines):
                     nxt = lines[i + 1]
-                    if len(nxt) >= 14 or "：" in nxt or "=" in nxt:
-                        window = line + "；" + nxt
+                    if not nxt.startswith("#") and (len(nxt) >= 14 or "：" in nxt or "=" in nxt):
+                        sep = " " if line[-1:] in "。！？；.!?;)" else ""
+                        window = line + sep + nxt
+                        span = {i, i + 1}
                 matched = sum(1 for kw in kws if kw.lower() in window.lower())
                 has_val = bool(_VALUE_TOKEN_RE.search(window))
                 if matched == 0 or not has_val:
                     continue
                 sc = matched * 2.2 + (1.4 if "|" in line else 0.0)
-                line_hits.append((sc, i, window))
+                line_hits.append((sc, i, span, window))
 
             if not line_hits:
                 continue
             line_hits.sort(key=lambda item: (-item[0], item[1]))
-            chosen = [w for _, _, w in line_hits[:3]]
+            chosen: list[str] = []
+            used_idx: set[int] = set()
+            for _, _, span, w in line_hits:
+                if span & used_idx:
+                    continue
+                chosen.append(w)
+                used_idx |= span
+                if len(chosen) >= 2:
+                    break
             joined = "；".join(dict.fromkeys(chosen))
             total_kw_cov = sum(1 for kw in kws if kw.lower() in joined.lower())
             chunk_score = total_kw_cov * 2.5 + line_hits[0][0] - rank_idx * 0.25

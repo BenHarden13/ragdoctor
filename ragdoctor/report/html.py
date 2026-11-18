@@ -900,7 +900,7 @@ def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
     env = Environment(autoescape=True)
     template = env.from_string(_TEMPLATE)
     return template.render(
-        run_dir=str(run_dir),
+        run_dir=run_dir.as_posix(),
         manifest=manifest,
         main_metric=chosen_main,
         judge=manifest.get("judge"),

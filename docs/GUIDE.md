@@ -38,8 +38,8 @@ RAGDoctor 的差异化在于三点：
 | 管线 | 解析 | 切块 | 检索 | rerank | 生成 |
 |---|---|---|---|---|---|
 | P1 `baseline` | PyMuPDF 纯文本 | 固定 512 token 滑窗 | bge-m3 向量 top-k | 无 | DeepSeek-V4-Flash |
-| P2 `strong` | MinerU（保留表格结构的 Markdown） | 按标题层级 | bge-m3 + BM25 混合，RRF 融合 | bge-reranker-v2-m3 | DeepSeek-V4-Flash |
-| P3 `visual`（M4） | 不解析，整页渲染成图 | 以页为单位 | ColQwen2 页面向量 | 无 | Qwen2.5-VL 看图回答 |
+| P2 `strong` | MinerU / 内置 `pymupdf_struct` 几何表格 | 按标题层级 | bge-m3 + BM25 混合，RRF 融合 | bge-reranker-v2-m3 | DeepSeek-V4-Flash |
+| P3 `visual` | 不解析，整页渲染成 150dpi PNG | 以页为单位 | VLM 页面向量 / ColQwen2.5 MaxSim | 无 | Qwen3-VL-32B-Instruct 看图回答 |
 
 故事线就是卖点：**「便宜基线 vs 重解析 vs 视觉派，中文复杂文档上谁赢、在哪种文档上赢」**。
 
@@ -51,12 +51,12 @@ RAGDoctor 的差异化在于三点：
 git clone https://github.com/BenHarden13/ragdoctor.git
 cd ragdoctor
 uv sync
-uv run pytest        # 561 项测试全部离线，不需要任何 API key
+uv run pytest        # 610 项测试全部离线，不需要任何 API key
 ```
 
 想真正跑问答/评测，需要一个 [SiliconFlow](https://cloud.siliconflow.cn) 的 API key（向量、生成、judge 共用一个）。在项目根建 `.env`：
 
-```
+```ini
 SILICONFLOW_API_KEY=sk-你的key
 ```
 
@@ -161,7 +161,7 @@ uv run ragdoctor report runs/exp1 [--main-metric ndcg@10]
 
 输出长这样（示例数据）：
 
-```
+```text
 RAGDoctor 分域体检报告 · runs/exp1
 
 nDCG@10 ★
@@ -176,7 +176,7 @@ nDCG@10 ★
 · [纯文本] 样本仅 5 题，不足以得出结论
 · [表格] 样本仅 1 题，不足以得出结论
 
-judge=Qwen/Qwen3.5-397B-A17B / prompt judge-correct-v1 · 价格表 2026-07-26 · 口径 metric-v1/cost-v1
+judge=zai-org/GLM-5.3 / prompt judge-correct-v1 · 价格表 2026-11-18 · 口径 metric-v1/cost-v1
 
 【警告】
 ⚠ p1/text 桶 n=5 < 10，样本过少不下结论
@@ -256,7 +256,7 @@ uv run ragdoctor recost runs/exp1 [--prices new.yaml] [--basis list|billed|if_pa
 - **六条中文数值规则**：百分比↔小数等价、**百分点 ≠ 百分比**（18.3% 对「18.3 个百分点」判错）、单位换算、有效数字（「约 18%」对「18.3%」最高 PARTIAL）、方向词反转、多值逐个判；
 - CoT-then-label：JSON 字段顺序强制 `reason → missing_points → label`——自回归下 label 之前生成的 token 才能影响它，把 label 放第一个键等于取消 CoT；
 - **judge 输入故意只有 question + reference + answer**：塞了上下文，judge 会被上下文说服，correctness 与 faithfulness 就纠缠了（用类型签名固化这个决定）；
-- **judge 模型与回答模型跨厂商跨家族**（Qwen3.5-397B vs DeepSeek-V4-Flash）——理由不只是自我偏好，更是**相关误差**：同族 judge 会以完全相同的方式读错同一张表；这条在 CLI 层做机器校验，配成同名直接拒跑；
+- **judge 模型与回答模型跨厂商跨家族**（`zai-org/GLM-5.3` vs `DeepSeek-V4-Flash` / `Qwen3-VL-32B`）——理由不只是自我偏好，更是**相关误差**：同族 judge 会以完全相同的方式读错同一张表；这条在 CLI 层做机器校验，配成同名直接拒跑；
 - 解析失败 → `UNPARSABLE`、从分母剔除单列——记 0 分等于冤枉一条管线；
 - `AbstainRate` 单列——拒答（保守）与胡说（幻觉）的工程含义相反。
 
@@ -309,7 +309,7 @@ uv run ragdoctor recost runs/exp1 [--prices new.yaml] [--basis list|billed|if_pa
 
 数据流（每步可单测）：
 
-```
+```text
 docs/*.pdf → 解析 → 页信号（跳过扫描页/太短页）
   → 页窗口规划（主页全文 + 邻页各 300 字只读参考区）+ 二维配额（类目×难度，最大余数法，无随机）
   → LLM 出 k=3 条候选
@@ -339,7 +339,7 @@ docs/*.pdf → 解析 → 页信号（跳过扫描页/太短页）
 2. **失败隔离分层**：genqa 窗口级、run 题级、judge 条级——任何单点失败只记档不中断整轮（一轮评测几百次调用，为一个失败扔掉全部已花的钱不可接受）；唯独建索引失败会中止该管线（后面所有题必然全失败，继续跑只是烧钱）。
 3. **续跑语义**：`runs.jsonl` 边跑边 flush；resume 只补未完成的题；qa/文档哈希不一致拒续跑。「为什么内容缓存不能替代续跑」：缓存不覆盖 parse→chunk→faiss、不记「这题永久失败」、表达不了「跳过已完成 records 只重算 evals」。
 4. **manifest = eval card**：每次 run 归档版本号（指标/judge prompt/成本口径）、git commit、价格快照、docs 哈希、种子、并发度……缺必填项 report 直接拒绝渲染。有测试断言 manifest **不含任何环境变量的值**。release 报告要能回答「这份结果是哪天、哪个 commit、哪版 prompt、按哪天的价跑出来的」。
-5. **561 项测试全部离线**（`httpx.MockTransport` 测试缝范式），clone 下来不需要任何 key 就能验证整个评测层的正确性——指标黄金数值全部用 pytrec_eval 实测钉死。
+5. **610 项测试全部离线**（`httpx.MockTransport` 测试缝范式），clone 下来不需要任何 key 就能验证整个评测层的正确性——指标黄金数值全部用 pytrec_eval 实测钉死。
 6. **一切会漂移的口径都有版本号**：`PROMPT_VERSION`、`JUDGE_PROMPT_VERSION`、`FAITHFULNESS_PROMPT_VERSION`、`METRIC_SPEC_VERSION`、`COST_SPEC_VERSION`、`prices.snapshot.yaml`。judge prompt 还有冻结哈希测试——改 prompt 必须同时改哈希和版本号，code review 一定看得到。
 7. **可复现的诚实口径**：temperature=0 但不吹「确定性」——README 主动承认服务端批处理导致的非批不变性，「可复现」承诺绑定缓存而不是绑定参数；judge 结果与 run 记录分文件，换 judge 只重写 judge 侧。
 8. **API key 只从环境变量读**，不进任何配置文件；`.env` 只接受配置类变量名，代理与证书类变量被忽略。
@@ -348,7 +348,7 @@ docs/*.pdf → 解析 → 页信号（跳过扫描页/太短页）
 
 ## 8. runs/ 结果目录说明
 
-```
+```text
 runs/exp1/
 ├── manifest.json               # 本次实验的 eval card（版本/哈希/种子/并发度）
 ├── index.json                  # IndexRecord（逐管线）：页数/chunk 数/embed token/分阶段延迟/成本

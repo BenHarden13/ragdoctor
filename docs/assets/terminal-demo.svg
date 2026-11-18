@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 576" width="980" height="576" font-family="'JetBrains Mono', 'Cascadia Mono', 'SFMono-Regular', Consolas, 'PingFang SC', 'Microsoft YaHei', monospace">
+  <style>
+    .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1.5; }
+    .bar { fill: #161b22; }
+    .txt { font-size: 13px; fill: #e6edf3; }
+    .dim { font-size: 12.5px; fill: #8b949e; }
+    .cmd { font-size: 13.5px; font-weight: 700; fill: #f0f6fc; }
+    .prompt { font-size: 13.5px; font-weight: 700; fill: #3fb950; }
+    .ok { fill: #3fb950; font-weight: 700; }
+    .bad { fill: #f85149; font-weight: 700; }
+    .cyan { fill: #58a6ff; font-weight: 700; }
+    .amber { fill: #d29922; font-weight: 700; }
+    .purple { fill: #bc8cff; font-weight: 700; }
+    .head { font-size: 13px; font-weight: 700; fill: #79c0ff; }
+
+    @keyframes s1 { 0%,1% { opacity: 0; } 3%,94% { opacity: 1; } 98%,100% { opacity: 0; } }
+    @keyframes s2 { 0%,7% { opacity: 0; } 9%,94% { opacity: 1; } 98%,100% { opacity: 0; } }
+    @keyframes s3 { 0%,13% { opacity: 0; } 15%,94% { opacity: 1; } 98%,100% { opacity: 0; } }
+    @keyframes s4 { 0%,19% { opacity: 0; } 22%,94% { opacity: 1; } 98%,100% { opacity: 0; } }
+    @keyframes s5 { 0%,27% { opacity: 0; } 31%,94% { opacity: 1; } 98%,100% { opacity: 0; } }
+    @keyframes s6 { 0%,38% { opacity: 0; } 42%,94% { opacity: 1; } 98%,100% { opacity: 0; } }
+    @keyframes s7 { 0%,50% { opacity: 0; } 53%,94% { opacity: 1; } 98%,100% { opacity: 0; } }
+    @keyframes s8 { 0%,60% { opacity: 0; } 64%,94% { opacity: 1; } 98%,100% { opacity: 0; } }
+    @keyframes blink { 0%,49% { opacity: 1; } 50%,100% { opacity: 0; } }
+
+    .f1 { animation: s1 16s ease-out infinite; }
+    .f2 { animation: s2 16s ease-out infinite; }
+    .f3 { animation: s3 16s ease-out infinite; }
+    .f4 { animation: s4 16s ease-out infinite; }
+    .f5 { animation: s5 16s ease-out infinite; }
+    .f6 { animation: s6 16s ease-out infinite; }
+    .f7 { animation: s7 16s ease-out infinite; }
+    .f8 { animation: s8 16s ease-out infinite; }
+    .cursor { animation: blink 1s step-end infinite; }
+
+    @media (prefers-reduced-motion: reduce) {
+      .f1,.f2,.f3,.f4,.f5,.f6,.f7,.f8 { animation: none !important; opacity: 1 !important; }
+    }
+  </style>
+
+  <!-- Terminal Window -->
+  <rect x="2" y="2" width="976" height="572" rx="14" class="bg"/>
+  <path d="M 2 16 Q 2 2 16 2 L 964 2 Q 978 2 978 16 L 978 38 L 2 38 Z" class="bar"/>
+  <line x1="2" y1="38" x2="978" y2="38" stroke="#30363d" stroke-width="1"/>
+  <circle cx="24" cy="20" r="6" fill="#ff5f56"/>
+  <circle cx="44" cy="20" r="6" fill="#ffbd2e"/>
+  <circle cx="64" cy="20" r="6" fill="#27c93f"/>
+  <text x="490" y="25" font-size="12" fill="#8b949e" text-anchor="middle">ragdoctor — zsh / pwsh · 零 API Key 离线实测演示</text>
+
+  <!-- Step 1: Command -->
+  <g class="f1">
+    <text x="24" y="66" class="prompt">❯</text>
+    <text x="42" y="66" class="cmd">uv run ragdoctor demo --open</text>
+  </g>
+
+  <!-- Step 2-4: Live Indexing & Eval Progress -->
+  <g class="f2">
+    <text x="24" y="90" class="dim">[1/3] P1 baseline  │ PyMuPDF 纯文本 → 512t 滑窗 → FAISS 稠密检索          </text>
+    <text x="646" y="90" class="ok">✔ 39 页 · 40 题完成 (1.1s)</text>
+  </g>
+  <g class="f3">
+    <text x="24" y="111" class="dim">[2/3] P2 strong    │ 结构化几何表格 → 章节切块 → 向量+中文BM25 RRF+重排 </text>
+    <text x="646" y="111" class="ok">✔ 39 页 · 40 题完成 (1.6s)</text>
+  </g>
+  <g class="f4">
+    <text x="24" y="132" class="dim">[3/3] P3 visual    │ 150dpi 页面渲染 → 单页图像单元 → MaxSim + 视觉提取  </text>
+    <text x="646" y="132" class="ok">✔ 39 页 · 40 题完成 (1.9s)</text>
+  </g>
+
+  <!-- Step 5: Rich Domain Matrix -->
+  <g class="f5">
+    <text x="24" y="164" class="head">RAGDoctor 分域体检报告 · CDocRAG-mini (8 PDFs / 39 Pages / 40 QAs · Holm 置换检验)</text>
+    <line x1="24" y1="173" x2="954" y2="173" stroke="#30363d" stroke-width="1"/>
+    <text x="24" y="193" class="dim">管线         纯文本(n=10)      多栏表格(n=10)      盖章扫描件(n=10)    数学公式(n=10)     总体正确率   单问成本(list)</text>
+    <text x="24" y="206" class="dim">─────────────────────────────────────────────────────────────────────────────────────────────────────────────────</text>
+
+    <text x="24" y="226" class="txt">baseline     nDCG  80 │ 95%    nDCG  59 │ </text>
+    <text x="372" y="226" class="bad">  0%</text>
+    <text x="412" y="226" class="txt">    nDCG   0 │ </text>
+    <text x="536" y="226" class="bad">  0%</text>
+    <text x="576" y="226" class="txt">    nDCG  66 │  60%       39%        ¥0.0034</text>
+
+    <text x="24" y="248" class="txt">strong       nDCG 100 │ 95%    </text>
+    <text x="280" y="248" class="ok">nDCG 100▲│ 100%</text>
+    <text x="412" y="248" class="txt">    nDCG   0 │ </text>
+    <text x="536" y="248" class="bad">  0%</text>
+    <text x="576" y="248" class="ok">    nDCG 100▲</text>
+    <text x="652" y="248" class="txt">│  60%       64%        </text>
+    <text x="860" y="248" class="ok">¥0.0019 ★最省</text>
+
+    <text x="24" y="270" class="txt">visual       nDCG 100 │ 95%    </text>
+    <text x="280" y="270" class="ok">nDCG 100▲│ 100%</text>
+    <text x="412" y="270" class="purple">    nDCG 100▲│  80%</text>
+    <text x="576" y="270" class="ok">    nDCG 100▲│ 100%       94%</text>
+    <text x="860" y="270" class="txt">¥0.0060</text>
+  </g>
+
+  <!-- Step 6: Attribution & Actionable Diagnosis -->
+  <g class="f6">
+    <rect x="24" y="288" width="930" height="92" rx="8" fill="#161b22" stroke="#30363d"/>
+    <text x="38" y="310" class="amber">【失败三分解：1 − 正确率 ≡ 解析丢失 parse_loss + 排序丢失 rank_loss + 命中仍答错 PRL】</text>
+    <text x="38" y="331" class="txt">· [表格] strong 显著领先 baseline +41 点 (p=0.002)：还原 `列 | 值` 同行结构 + Rerank 浓缩上下文，成本反降 44%</text>
+    <text x="38" y="351" class="txt">· [扫描] P1/P2 在无字层红头扫描页 parse_loss=100%，调检索无效；唯 P3 visual 整页看图实现 parse_loss=0%</text>
+    <text x="38" y="370" class="ok">✔ 已生成零 CDN 单文件交互式诊断看板：runs/demo_report.html</text>
+  </g>
+
+  <!-- Step 7: Live Chat Hot-Swap -->
+  <g class="f7">
+    <text x="24" y="408" class="prompt">❯</text>
+    <text x="42" y="408" class="cmd">uv run ragdoctor chat --offline</text>
+    <text x="315" y="408" class="dim"># 索引一次，实时 /switch 热切换管线重跑同一题</text>
+    <text x="24" y="432" class="cyan">[baseline] ❯</text>
+    <text x="132" y="432" class="txt">晶圆搬运机械手 2025 年营收与同比增速是多少？</text>
+  </g>
+
+  <!-- Step 8: Side-by-Side REPL Contrast -->
+  <g class="f8">
+    <text x="24" y="454" class="bad">  ✘ baseline 回答：</text>
+    <text x="172" y="454" class="dim">根据提供的资料无法回答该问题  （原因：PyMuPDF 流式文本把多栏表头与金额拆到相隔 14 行）</text>
+    <text x="24" y="478" class="cyan">[baseline] ❯</text>
+    <text x="132" y="478" class="cmd">/switch strong</text>
+    <text x="268" y="478" class="dim">→</text>
+    <text x="292" y="478" class="cmd">/retry</text>
+    <text x="24" y="502" class="ok">  ✔ strong   回答：</text>
+    <text x="172" y="502" class="txt">晶圆搬运机械手 | 16.80 亿元 | 同比 +34.4% | 毛利率 48.2% （《fin_report_2025.pdf》第 2 页）</text>
+    <text x="24" y="528" class="cyan">[strong]   ❯</text>
+    <text x="132" y="528" class="cmd">/switch visual</text>
+    <text x="268" y="528" class="dim">→ 提问红头盖章扫描件：「洁净室沉降菌实测值与证书编号？」</text>
+    <text x="24" y="551" class="purple">  ✔ visual   回答：</text>
+    <text x="172" y="551" class="txt">证书编号：JS-CLEAN-2025-0819；沉降菌实测 0.2 CFU/皿 （《scan_certificates_2025.pdf》第 5 页）</text>
+    <rect x="896" y="539" width="8" height="15" fill="#58a6ff" class="cursor"/>
+  </g>
+</svg>
