@@ -12,7 +12,7 @@
   <p>
     <a href="https://github.com/BenHarden13/ragdoctor/actions/workflows/ci.yml"><img src="https://github.com/BenHarden13/ragdoctor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+"></a>
-    <a href="tests/"><img src="https://img.shields.io/badge/Offline_Tests-610_Passed-15803d?logo=pytest&logoColor=white" alt="610 Offline Tests Passed"></a>
+    <a href="tests/"><img src="https://img.shields.io/badge/Offline_Tests-619_Passed-15803d?logo=pytest&logoColor=white" alt="619 Offline Tests Passed"></a>
     <a href="datasets/cdocrag-mini/README.md"><img src="https://img.shields.io/badge/Dataset-CDocRAG--mini_(CC--BY--4.0)-7c3aed" alt="CDocRAG-mini"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b" alt="License: MIT"></a>
     <a href="https://htmlpreview.github.io/?https://github.com/BenHarden13/ragdoctor/blob/main/runs/demo_report.html"><img src="https://img.shields.io/badge/Live_Demo-在线交互看板_↗-0f6ea8" alt="Live Demo Report"></a>
@@ -257,8 +257,8 @@ uv run ragdoctor genqa --docs ./my_pdfs --out my_qa.jsonl
 # ② 同一批文档跑多管线对照实验（内置内容哈希磁盘缓存 + 单题失败隔离 + Ctrl-C 断点续跑）
 uv run ragdoctor run --docs ./my_pdfs --qa my_qa.jsonl --pipelines baseline,strong,visual --out runs/exp1
 
-# ③ 渲染终端体检表并导出零 CDN 单文件交互式 HTML 报告
-uv run ragdoctor report runs/exp1 --html runs/exp1/report.html
+# ③ 渲染终端体检表并导出零 CDN 单文件交互式 HTML 与 GitHub Markdown 报告
+uv run ragdoctor report runs/exp1 --html runs/exp1/report.html --md runs/exp1/summary.md
 
 # ④ 选定最优管线后，直接进入连续问答台或执行单次溯源提问
 uv run ragdoctor chat --docs ./my_pdfs --pipeline strong
@@ -277,7 +277,9 @@ uv run ragdoctor ask "2024 年公司研发费用同比增长多少？" --docs ex
 | `ask` | 单次文档问答并打印命中页码、Token 与阶段耗时 | `uv run ragdoctor ask "问题" --docs examples` |
 | `genqa` | 从 PDF 目录合成并质控页级出处测试集 | `uv run ragdoctor genqa --docs ./my_pdfs --out qa.jsonl` |
 | `run` | 执行多管线端到端评测并归档 `manifest.json` | `uv run ragdoctor run --docs ./my_pdfs --qa qa.jsonl` |
-| `report` | 输出终端分域体检表与单文件 HTML 诊断报告 | `uv run ragdoctor report runs/exp1 --html report.html` |
+| `report` | 输出终端体检表、单文件 HTML 与 GFM Markdown 报告 | `uv run ragdoctor report runs/exp1 --html report.html --md summary.md` |
+| `rejudge` | **免重跑管线与索引**，换新 Judge 离线重评已有实验 | `uv run ragdoctor rejudge runs/exp1 --judge-config my_judge.yaml` |
+| `compare` | **跨实验配对回归检验**（对比改参数前后的显著性与成本差） | `uv run ragdoctor compare runs/exp_v1 runs/exp_v2 --metric correctness` |
 | `recost` | 离线切换 `list / billed / if_paid` 三种口径复算成本 | `uv run ragdoctor recost runs/exp1 --basis if_paid` |
 | `agree` | 导出无锚定盲标表并计算人机一致率 QWK κ 与置信区间 | `uv run ragdoctor agree runs/exp1 --sample 30 --out ann.jsonl` |
 
@@ -298,10 +300,10 @@ docker run --rm -v "${PWD}/runs:/app/runs" ragdoctor:1.0 demo
 
 1. **以物理页 `(doc, page)` 为唯一跨模态对齐单位**：文本块检索结果按 `MaxP`（首次出现排名）展开为有序页集合，且截断 `@k` 严格数页不数块——彻底堵死「把 `chunk_size` 调大就能让 Recall@5 机械虚涨」的消融漏洞，全部检索指标黄金值与 `pytrec_eval` 逐位钉死。
 2. **互斥完备的失败三分解恒等式**：严格满足 `1 − Correctness ≡ parse_loss + rank_loss + prl`（单测逐桶校验浮点误差 `< 1e-9`），将笼统的准确率差距直接映射为「换解析器」「加混合重排」或「改生成 Prompt」。
-3. **防幻觉与防锚定的中文 Judge 体系**：输出空间收敛为四档枚举（`CORRECT / PARTIAL / INCORRECT / ABSTAIN`），JSON 字段顺序强制 `reason → missing_points → label`（保证自回归思维链先于打分）；内置六条中文数值硬规则（严格区分「百分比」与「百分点」），扫描页视觉管线支持同页代理评估（F14）且无字层诚实标记 `no_judgeable_context`。
+3. **防幻觉与防锚定的中文 Judge + 零成本引用与拒答校准**：输出空间收敛为四档枚举（`CORRECT / PARTIAL / INCORRECT / ABSTAIN`），JSON 字段顺序强制 `reason → missing_points → label`；内置六条中文数值硬规则、不可回答题（Negative Rejection）零成本拒答校准，以及 ALCE 风格**出处页码引用准确率（`Citation Precision / Recall / F1` + 幽灵页码检测）**。
 4. **诚实可复算的生产成本账本**：价格表键强制带平台前缀 `provider:model`；本地磁盘缓存命中时自动回填冷启动 Token 用量，确保 `list` 标准成本始终反映「真实上生产的单问与千页单价」，缺失定价显式报 `?` 绝不静默计 0 元。
-5. **全链路内容哈希缓存与溯源卡（Eval Card）**：缓存键绑定模型、端点、Prompt 版本号与请求体哈希；每次实验自动归档 `manifest.json` 与价格快照，缺失必填元数据的目录 `report` 直接拒绝渲染。
-6. **610 项全离线确定性测试**：基于 `httpx.MockTransport` 网络桩与 Prompt 冻结哈希契约测试，无需联网即可在 30 秒内验证全部评测数学、续跑校验与异常隔离逻辑：
+5. **全链路内容哈希缓存与高性能工程实现**：缓存覆盖 PDF 结构化解析结果（`ParsedDocCache`）、Embedding 与 LLM/Judge 响应；并发问答共享 HTTP Keep-Alive 连接池，后期交互 `MaxSim` 采用 3D 连续张量单次 BLAS 矩阵检索，配对置换与 Bootstrap 置信区间全向量化计算。
+6. **619 项全离线确定性测试**：基于 `httpx.MockTransport` 网络桩与 Prompt 冻结哈希契约测试，无需联网即可验证全部评测数学、续跑去重、`rejudge / compare` 与异常隔离逻辑：
 
 ```bash
 uv run pytest -q
@@ -314,23 +316,23 @@ uv run pytest -q
 ```text
 ragdoctor/
 ├── ragdoctor/
-│   ├── cli.py               # Typer CLI（quickstart / demo / chat / doctor / ask / genqa / run / report / recost / agree）
-│   ├── pipeline.py          # 可插拔组件注册表与跨模态索引/问答编排
+│   ├── cli.py               # Typer CLI（quickstart / demo / chat / doctor / ask / genqa / run / report / rejudge / compare / recost / agree）
+│   ├── pipeline.py          # 可插拔组件注册表、解析结果缓存与跨模态索引/问答编排
 │   ├── core/                # 1-Based 页对齐 Schema、YAML 配置校验、内容哈希 DiskCache、安全环境变量加载
 │   ├── configs/             # baseline / strong / visual 管线预设、跨家族 judge 配置、阶梯价格表
 │   ├── parsers/             # pymupdf / pymupdf_struct（免 GPU 几何表格）/ mineru（兼容 2.5–4.x）/ page_image
 │   ├── chunkers/            # fixed_window（精确字符偏移）/ by_heading（章节续块标题锚点）/ by_page
 │   ├── embedders/           # api_embed / local_ngram（零 Key 本地哈希向量）/ colqwen & vlm_page_embed
-│   ├── retrievers/          # dense (FAISS) / bm25 (jieba + CJK bigram) / hybrid_rrf / maxsim
+│   ├── retrievers/          # dense (FAISS) / bm25 (jieba + CJK bigram) / hybrid_rrf / 3D 向量化 maxsim
 │   ├── rerankers/           # api_rerank (/rerank) / llm_rerank (Chat Listwise RankGPT)
-│   ├── generators/          # deepseek (OpenAI 兼容文本生成) / vlm (Base64 多模态看图生成)
-│   ├── eval/                # 页级检索指标、跨家族 Judge 与忠实度、三口径成本、配对置换检验与归因聚合
+│   ├── generators/          # deepseek (Keep-Alive 连接池复用) / vlm (内存图像哈希与 Base64 缓存)
+│   ├── eval/                # 页级检索指标、出处引用 F1、跨家族 Judge 与忠实度、三口径成本、向量化置换检验
 │   ├── genqa/               # 页窗口二维配额出题 + 规则过滤 + 引文反推页码 + Critic + Round-Trip 盲答质控
-│   └── report/              # Rich 终端体检表 + 零 CDN 单文件交互式 HTML 诊断看板
+│   └── report/              # Rich 终端体检表 + GFM Markdown 导出 + 零 CDN 单文件交互式 HTML 看板
 ├── datasets/cdocrag-mini/   # 8 份多页中文复杂 PDF（39 页）+ 40 道四域标注 QA + 可复现生成脚本
 ├── examples/                # 5 份轻量示例 PDF + 单 Chat Key 混合检索自定义 YAML 示例
 ├── docs/                    # 方法论详解 GUIDE.md、M2 设计决策文档与实测展示资产
-├── tests/                   # 610 项全离线单元与端到端契约测试
+├── tests/                   # 619 项全离线单元与端到端契约测试
 └── Dockerfile               # 开箱即跑容器镜像构建文件
 ```
 

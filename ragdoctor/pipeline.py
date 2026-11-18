@@ -22,10 +22,12 @@ from ragdoctor.chunkers.by_heading import ByHeadingChunker
 from ragdoctor.chunkers.by_page import ByPageChunker
 from ragdoctor.chunkers.fixed_window import FixedWindowChunker
 from ragdoctor.chunkers.tokenizer import load_tokenizer
+from ragdoctor.core.cache import DiskCache
 from ragdoctor.core.config import ComponentConfig, PipelineConfig
 from ragdoctor.core.schema import (
     Chunk,
     DocStat,
+    Document,
     IndexRecord,
     RetrievalResult,
     RunRecord,
@@ -166,6 +168,39 @@ class Pipeline:
         self.generator = generator
         self.reranker = reranker
         self.chunks: list[Chunk] = []
+        self._doc_cache = DiskCache()
+
+    async def aclose(self) -> None:
+        """释放组件持有的长连接池（HTTP keep-alive 客户端等）。"""
+        for comp in (self.embedder, self.reranker, self.generator):
+            close_fn = getattr(comp, "aclose", None)
+            if callable(close_fn):
+                await close_fn()
+
+    def _parse_with_cache(self, path: Path, pdf_sha: str) -> tuple[Document, bool]:
+        """对确定性纯文件解析器（PyMuPDF / PyMuPDFStruct）做内容哈希落盘缓存，加速重复 ask/run。"""
+        if type(self.parser) not in (PyMuPDFParser, PyMuPDFStructParser):
+            return self.parser.parse(path), False
+        key = DiskCache.make_key(
+            {
+                "kind": "parsed_doc",
+                "version": "parsed-doc-v1",
+                "parser": type(self.parser).__name__,
+                "params": self.config.parser.params,
+                "doc_id": path.name,
+                "sha256": pdf_sha,
+            }
+        )
+        cached = self._doc_cache.get("parsed_doc", key)
+        if isinstance(cached, dict):
+            try:
+                doc = Document.model_validate({**cached, "doc_id": path.name, "source_path": str(path)})
+                return doc, True
+            except Exception:
+                pass
+        doc = self.parser.parse(path)
+        self._doc_cache.set("parsed_doc", key, doc.model_dump(mode="json"))
+        return doc, False
 
     async def index(self, docs_dir: str | Path) -> IndexRecord:
         """解析目录下全部 PDF → 切块 →（可选）向量化 → 建索引，返回可落盘的索引档案。"""
@@ -180,13 +215,17 @@ class Pipeline:
         skipped: list[str] = []
         parse_ms = chunk_ms = 0.0
 
+        parse_cached_docs = 0
         for path in pdf_paths:
             t_parse = time.perf_counter()
+            pdf_sha = _sha256_of(path)
             try:
-                doc = self.parser.parse(path)
+                doc, hit_parse_cache = self._parse_with_cache(path, pdf_sha)
             except Exception as e:  # 加密/损坏 PDF 不该中断整轮索引
                 skipped.append(f"{path.name}: {type(e).__name__}: {e}")
                 continue
+            if hit_parse_cache:
+                parse_cached_docs += 1
             t_chunk = time.perf_counter()
             parse_ms += (t_chunk - t_parse) * 1000
             doc_chunks = self.chunker.chunk(doc)
@@ -204,7 +243,7 @@ class Pipeline:
                     indexed_pages=covered_pages,
                     chunks=len(doc_chunks),
                     chunk_tokens=sum(c.token_count or 0 for c in doc_chunks),
-                    sha256=_sha256_of(path),
+                    sha256=pdf_sha,
                     bytes=path.stat().st_size,
                     meta=dict(doc.meta),
                 )
@@ -285,6 +324,7 @@ class Pipeline:
             cache={
                 "embed_texts_total": len(chunks) if self.embedder is not None else 0,
                 "embed_requests": embed_usage.requests,
+                "parse_docs_cached": parse_cached_docs,
             },
             embedding_model=getattr(self.embedder, "model", "") if self.embedder else "",
             embedding_dim=_infer_embedding_dim(vectors),

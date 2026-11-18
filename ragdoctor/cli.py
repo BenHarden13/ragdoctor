@@ -72,17 +72,22 @@ def ask(
         pipe = build_pipeline(load_pipeline(pipeline))
 
         async def _run():
-            index = await pipe.index(docs)
-            embed = index.usage.get("embed_docs")
-            emb_tok = embed.prompt_tokens if embed is not None else 0
-            typer.echo(
-                f"已索引 {len(index.docs)} 份文档 / {index.total_pages} 页 → "
-                f"{index.total_chunks} 个块（embed {emb_tok} token，"
-                f"{index.latency_ms['total']:.0f}ms，缓存命中不计费）"
-            )
-            for skipped in index.skipped_docs:
-                typer.secho(f"  跳过：{skipped}", fg=typer.colors.YELLOW, err=True)
-            return await pipe.ask(question)
+            try:
+                index = await pipe.index(docs)
+                embed = index.usage.get("embed_docs")
+                emb_tok = embed.prompt_tokens if embed is not None else 0
+                typer.echo(
+                    f"已索引 {len(index.docs)} 份文档 / {index.total_pages} 页 → "
+                    f"{index.total_chunks} 个块（embed {emb_tok} token，"
+                    f"{index.latency_ms['total']:.0f}ms，缓存命中不计费）"
+                )
+                for skipped in index.skipped_docs:
+                    typer.secho(f"  跳过：{skipped}", fg=typer.colors.YELLOW, err=True)
+                return await pipe.ask(question)
+            finally:
+                close_fn = getattr(pipe, "aclose", None)
+                if callable(close_fn):
+                    await close_fn()
 
         record = asyncio.run(_run())
     except (ApiError, *_ERROR_TYPES) as e:
@@ -296,10 +301,11 @@ def run(
 def report(
     run_dir: Annotated[Path, typer.Argument(help="run 的结果目录")],
     html: Annotated[Path | None, typer.Option(help="同时导出单文件 HTML 报告到该路径")] = None,
-    main_metric: Annotated[str | None, typer.Option("--main-metric", help="切换主指标展示（默认读 manifest 的 ndcg@10）")] = None,
+    md: Annotated[Path | None, typer.Option("--md", help="同时导出 GitHub Flavored Markdown 摘要表到该路径")] = None,
+    main_metric: Annotated[str | None, typer.Option("--main-metric", help="切换主指标展示（如 ndcg@10 / correctness / citation_f1）")] = None,
 ) -> None:
-    """出终端体检报告：分域对比表 + 失败归因 + 结论句 + 溯源信息；--html 另出单文件交互式网页版。"""
-    from ragdoctor.report.terminal import render_report
+    """出终端体检报告：分域对比表 + 失败归因 + 结论句 + 溯源信息；支持同时导出 HTML 与 Markdown。"""
+    from ragdoctor.report.terminal import render_markdown, render_report
 
     try:
         render_report(run_dir, main_metric=main_metric)
@@ -310,6 +316,71 @@ def report(
             html.parent.mkdir(parents=True, exist_ok=True)
             html.write_text(content, encoding="utf-8")
             typer.echo(f"\nHTML 报告已写入 {html}（单文件零外部依赖，双击即可在浏览器打开）")
+        if md is not None:
+            md_content = render_markdown(run_dir, main_metric=main_metric)
+            md.parent.mkdir(parents=True, exist_ok=True)
+            md.write_text(md_content, encoding="utf-8")
+            typer.echo(f"Markdown 报告已写入 {md}（可直接粘贴至 GitHub PR / CI Summary）")
+    except (*_ERROR_TYPES,) as e:
+        _fail(e)
+
+
+@app.command()
+def rejudge(
+    run_dir: Annotated[Path, typer.Argument(help="已有 run 的结果目录（不重跑管线与索引）")],
+    judge_config: Annotated[Path | None, typer.Option(help="新 judge 配置 YAML（缺省读 configs/judge.yaml）")] = None,
+    qa: Annotated[Path | None, typer.Option(help="覆盖题库路径（缺省读 manifest 中的 qa_path）")] = None,
+    no_faithfulness: Annotated[bool, typer.Option("--no-faithfulness", help="只重评正确性，不评忠实度")] = False,
+    html: Annotated[Path | None, typer.Option(help="重评后顺带刷新单文件 HTML 报告")] = None,
+) -> None:
+    """不重跑任何管线，用新 Judge 对已有 runs.jsonl 重新评分并刷新聚合报告。"""
+    from ragdoctor.core.api import ApiError
+    from ragdoctor.core.env import load_env_file
+    from ragdoctor.eval.judge import CorrectnessJudge, FaithfulnessJudge, load_judge_config
+    from ragdoctor.eval.runner import load_manifest, rejudge_suite
+    from ragdoctor.report.terminal import render_report
+
+    try:
+        load_env_file()
+        manifest = load_manifest(run_dir)
+        settings = load_judge_config(judge_config)
+        for pname, pcfg in (manifest.get("pipeline_configs") or {}).items():
+            gen_model = str(pcfg.get("generator") or "")
+            if gen_model and settings.model == gen_model:
+                raise ValueError(
+                    f"judge 模型 {settings.model} 与管线 '{pname}' 的生成模型相同（违反 J12 跨家族铁律）"
+                )
+        judge = CorrectnessJudge.from_settings(settings)
+        faith = None if no_faithfulness else FaithfulnessJudge.from_settings(settings)
+        asyncio.run(rejudge_suite(run_dir, judge=judge, faithfulness=faith, qa_path=qa))
+        render_report(run_dir)
+        if html is not None:
+            from ragdoctor.report.html import render_html
+
+            html.parent.mkdir(parents=True, exist_ok=True)
+            html.write_text(render_html(run_dir), encoding="utf-8")
+            typer.echo(f"\nHTML 报告已刷新：{html}")
+    except (ApiError, *_ERROR_TYPES) as e:
+        _fail(e)
+
+
+@app.command()
+def compare(
+    run_a: Annotated[Path, typer.Argument(help="基线实验目录 A（如改动前 runs/exp_v1）")],
+    run_b: Annotated[Path, typer.Argument(help="候选实验目录 B（如改动后 runs/exp_v2）")],
+    pipeline_a: Annotated[str | None, typer.Option("--pipeline-a", help="实验 A 中的管线名（缺省取首条）")] = None,
+    pipeline_b: Annotated[str | None, typer.Option("--pipeline-b", help="实验 B 中的管线名（缺省同名或取首条）")] = None,
+    metric: Annotated[str, typer.Option("--metric", help="对比指标：ndcg@10 / recall@5 / correctness / citation_f1")] = "ndcg@10",
+) -> None:
+    """跨实验目录配对回归对比：检验改切块/改模型/改 Prompt 前后的指标与成本变化是否统计显著。"""
+    from ragdoctor.eval.runner import compare_runs
+    from ragdoctor.report.terminal import render_compare_report
+
+    try:
+        diff = compare_runs(
+            run_a, run_b, pipeline_a=pipeline_a, pipeline_b=pipeline_b, metric=metric
+        )
+        render_compare_report(diff)
     except (*_ERROR_TYPES,) as e:
         _fail(e)
 

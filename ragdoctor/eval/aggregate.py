@@ -20,12 +20,14 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pydantic import BaseModel, Field
 
 from ragdoctor.core.schema import Evidence, Query, RunRecord
+from ragdoctor.eval.citation import CitationScore
 from ragdoctor.eval.judge import JudgeVerdict
 from ragdoctor.eval.retrieval_metrics import (
     RetrievalScores,
     normalize_doc_id,
 )
 from ragdoctor.eval.stats import (
+    bootstrap_ci,
     holm_bonferroni,
     paired_diff_ci,
     paired_randomization_p,
@@ -107,6 +109,11 @@ class BucketReport(BaseModel):
     correctness: MetricValue = Field(default_factory=MetricValue)
     exact_rate: MetricValue = Field(default_factory=MetricValue)
     abstain_rate: MetricValue = Field(default_factory=MetricValue)
+    rejection_rate: MetricValue = Field(default_factory=MetricValue, description="不可回答题正确拒答率")
+    citation_f1: MetricValue = Field(default_factory=MetricValue, description="出处页码引用 F1")
+    citation_precision: MetricValue = Field(default_factory=MetricValue, description="出处页码引用精确率")
+    citation_recall: MetricValue = Field(default_factory=MetricValue, description="出处页码引用召回率")
+    phantom_citations: int = Field(default=0, description="指向不存在页码或无据题硬编出处的次数")
     failure: FailureDecomposition = Field(default_factory=FailureDecomposition)
     mean_cost_rmb: float | None = None
     cost_partial: bool = Field(default=False, description="有模型查不到价格，展示应为 ?")
@@ -162,6 +169,9 @@ def aggregate_retrieval(
             metric = MetricValue(mean=mean, n=len(present))
             if name == "hit":  # 0/1 指标用 Wilson，避免全对时给出零宽区间
                 low, high = wilson_ci(round(sum(present)), len(present))
+                metric.ci_low, metric.ci_high = low, high
+            elif len(present) >= 2:
+                low, high = bootstrap_ci(present, n_boot=2_000, seed=0)
                 metric.ci_low, metric.ci_high = low, high
             result[key] = metric
     # 天花板：|gold| > k 时 Recall@k 再完美也到不了 1，跨桶横读必须先看它
@@ -247,16 +257,40 @@ def aggregate_correctness(verdicts: Sequence[JudgeVerdict]) -> tuple[MetricValue
         return MetricValue(), MetricValue(), MetricValue(), n_failed
 
     n = len(scored)
-    correctness = sum(v.score for v in scored) / (2 * n)
+    per_item_acc = [v.score / 2.0 for v in scored]
+    correctness = sum(per_item_acc) / n
+    corr_ci = bootstrap_ci(per_item_acc, n_boot=2_000, seed=0) if n >= 2 else (None, None)
     n_exact = sum(1 for v in scored if v.score == 2)
     n_abstain = sum(1 for v in scored if str(v.label).upper().endswith("ABSTAIN"))
     exact_low, exact_high = wilson_ci(n_exact, n)
     abstain_low, abstain_high = wilson_ci(n_abstain, n)
     return (
-        MetricValue(mean=correctness, n=n),
+        MetricValue(mean=correctness, n=n, ci_low=corr_ci[0], ci_high=corr_ci[1]),
         MetricValue(mean=n_exact / n, n=n, ci_low=exact_low, ci_high=exact_high),
         MetricValue(mean=n_abstain / n, n=n, ci_low=abstain_low, ci_high=abstain_high),
         n_failed,
+    )
+
+
+def aggregate_citations(
+    scores: Sequence[CitationScore],
+) -> tuple[MetricValue, MetricValue, MetricValue, int]:
+    """返回 (citation_f1, citation_precision, citation_recall, total_phantom_pages)。"""
+    phantom = sum(s.phantom_pages for s in scores)
+    ok = [s for s in scores if s.status == "ok" and s.f1 is not None]
+    if not ok:
+        return MetricValue(), MetricValue(), MetricValue(), phantom
+
+    def _mv(vals: list[float]) -> MetricValue:
+        m = sum(vals) / len(vals)
+        lo, hi = bootstrap_ci(vals, n_boot=2_000, seed=0) if len(vals) >= 2 else (None, None)
+        return MetricValue(mean=m, n=len(vals), ci_low=lo, ci_high=hi)
+
+    return (
+        _mv([float(s.f1) for s in ok]),
+        _mv([float(s.precision) for s in ok if s.precision is not None]),
+        _mv([float(s.recall) for s in ok if s.recall is not None]),
+        phantom,
     )
 
 

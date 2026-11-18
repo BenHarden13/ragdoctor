@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 
 from ragdoctor.core.api import cached_usage, post_json, require_api_key, usage_from_response
@@ -41,6 +43,25 @@ class ApiReranker:
         self.timeout = timeout
         self._cache = DiskCache(cache_dir)
         self._transport = transport  # 测试缝：注入 httpx.MockTransport
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self._transport,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop = None
 
     async def rerank(
         self, query: str, hits: list[RetrievedChunk], *, client: httpx.AsyncClient | None = None
@@ -73,19 +94,13 @@ class ApiReranker:
             )
 
         api_key = require_api_key(self.api_key_env)
-        owned_client = client is None
-        if client is None:
-            client = httpx.AsyncClient(timeout=self.timeout, transport=self._transport)
-        try:
-            data = await post_json(
-                client,
-                f"{self.base_url}/rerank",
-                headers={"Authorization": f"Bearer {api_key}"},
-                payload=payload,
-            )
-        finally:
-            if owned_client:
-                await client.aclose()
+        active_client = client or self._get_client()
+        data = await post_json(
+            active_client,
+            f"{self.base_url}/rerank",
+            headers={"Authorization": f"Bearer {api_key}"},
+            payload=payload,
+        )
 
         # rerank 接口的 usage 字段各家不一（total_tokens / prompt_tokens 混用），
         # 归一到 prompt_tokens：rerank 没有 completion，输入 token 就是全部计费量

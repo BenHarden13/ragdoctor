@@ -514,8 +514,8 @@ def snapshot_prices(prices: PriceTable, out_dir: Path) -> Path:
     return path
 
 
-def load_records(path: str | Path) -> list[RunRecord]:
-    """读 runs.jsonl。坏行报错并带行号——半截文件静默少算钱比报错糟糕得多。"""
+def load_records(path: str | Path, *, dedupe: bool = True) -> list[RunRecord]:
+    """读 runs.jsonl。坏行报错并带行号；默认遵守 manifest 声明的同 (pipeline, qid) 末行覆盖契约。"""
     records: list[RunRecord] = []
     with open(path, encoding="utf-8-sig") as f:
         for lineno, line in enumerate(f, start=1):
@@ -526,7 +526,15 @@ def load_records(path: str | Path) -> list[RunRecord]:
                 records.append(RunRecord.model_validate(json.loads(line)))
             except Exception as e:
                 raise ValueError(f"{path} 第 {lineno} 行不是合法的 RunRecord: {e}") from e
-    return records
+    if not dedupe or len(records) <= 1:
+        return records
+    by_key: dict[tuple[str, str], RunRecord] = {}
+    for rec in records:
+        key = (rec.pipeline, rec.qid)
+        if key in by_key:
+            del by_key[key]  # 保持最后一次写入的位置顺序
+        by_key[key] = rec
+    return list(by_key.values())
 
 
 def recost(

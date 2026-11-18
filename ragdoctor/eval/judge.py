@@ -717,6 +717,29 @@ class CorrectnessJudge(_BaseJudge):
         与参考矛盾」的答案判对，correctness 与 faithfulness 就此纠缠成一个指标。
         """
         reference = (query.reference_answer or "").strip()
+        unanswerable = bool(query.meta.get("unanswerable")) or (bool(reference) and is_abstention(reference))
+        if unanswerable:
+            abstained = not answer.strip() or is_abstention(answer)
+            label_u: CorrectnessLabel = "CORRECT" if abstained else "INCORRECT"
+            reason_u = (
+                "不可回答题正确拒答（零成本规则判定）"
+                if abstained
+                else "不可回答题未拒答，发生无依据幻觉作答"
+            )
+            return JudgeVerdict(
+                qid=query.qid,
+                pipeline=pipeline,
+                label=label_u,
+                score=LABEL_TO_SCORE[label_u],
+                reason=reason_u,
+                missing_points=[] if abstained else [reference or "应当明确拒答"],
+                judge_model=self.model,
+                temperature=self.temperature,
+                usage=TokenUsage(model=self.model, provider=self.provider, requests=0),
+                cached=True,
+                raw="",
+                answer_char_len=len(answer),
+            )
         if not reference:
             return None
 

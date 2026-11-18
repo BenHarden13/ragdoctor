@@ -12,7 +12,7 @@
   <p>
     <a href="https://github.com/BenHarden13/ragdoctor/actions/workflows/ci.yml"><img src="https://github.com/BenHarden13/ragdoctor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+"></a>
-    <a href="tests/"><img src="https://img.shields.io/badge/Offline_Tests-610_Passed-15803d?logo=pytest&logoColor=white" alt="610 Offline Tests Passed"></a>
+    <a href="tests/"><img src="https://img.shields.io/badge/Offline_Tests-619_Passed-15803d?logo=pytest&logoColor=white" alt="619 Offline Tests Passed"></a>
     <a href="datasets/cdocrag-mini/README.md"><img src="https://img.shields.io/badge/Dataset-CDocRAG--mini_(CC--BY--4.0)-7c3aed" alt="CDocRAG-mini"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b" alt="License: MIT"></a>
     <a href="https://htmlpreview.github.io/?https://github.com/BenHarden13/ragdoctor/blob/main/runs/demo_report.html"><img src="https://img.shields.io/badge/Live_Demo-Interactive_Report_↗-0f6ea8" alt="Live Demo Report"></a>
@@ -183,10 +183,12 @@ uv run ragdoctor genqa --docs ./my_pdfs --out my_qa.jsonl
 # 2. Benchmark multiple pipelines (content-addressed DiskCache + per-query fault isolation + Ctrl-C resume)
 uv run ragdoctor run --docs ./my_pdfs --qa my_qa.jsonl --pipelines baseline,strong,visual --out runs/exp1
 
-# 3. Render terminal tables & standalone zero-CDN HTML report
-uv run ragdoctor report runs/exp1 --html runs/exp1/report.html
+# 3. Render terminal tables, standalone zero-CDN HTML report, and GFM Markdown summary
+uv run ragdoctor report runs/exp1 --html runs/exp1/report.html --md runs/exp1/summary.md
 
-# 4. Recompute costs under list/billed/if_paid basis or audit human-judge QWK κ agreement
+# 4. Re-score with a new Judge without re-running pipelines, compare runs, or audit human κ
+uv run ragdoctor rejudge runs/exp1 --judge-config my_judge.yaml
+uv run ragdoctor compare runs/exp_v1 runs/exp_v2 --metric correctness
 uv run ragdoctor recost runs/exp1 --basis if_paid
 uv run ragdoctor agree runs/exp1 --sample 30 --out annotations.jsonl
 ```
@@ -197,9 +199,9 @@ uv run ragdoctor agree runs/exp1 --sample 30 --out annotations.jsonl
 
 1. **1-Based Physical Page `(doc, page)` Alignment**: Sub-page chunks map to ordered page sets via `MaxP` (`rank(page) = min rank(c)`), and `@k` counts distinct pages rather than chunks — preventing larger chunk sizes from artificially inflating Recall@5. All retrieval metrics are bit-pinned against `pytrec_eval`.
 2. **Mutually Exclusive 3-Way Failure Decomposition**: `1 − Correctness ≡ parse_loss + rank_loss + prl` (verified per bucket to `< 1e-9` in tests), turning raw error rates into concrete engineering actions.
-3. **De-Anchored Judge & Faithfulness**: 4-class rubric (`CORRECT / PARTIAL / INCORRECT / ABSTAIN`) with mandatory `reason → missing_points → label` JSON ordering (CoT-before-verdict), programmatic citation stripping before claim verification, and honest `no_judgeable_context` tracking on pure raster scans.
+3. **De-Anchored Judge, Citation F1 & Negative Rejection**: 4-class rubric (`CORRECT / PARTIAL / INCORRECT / ABSTAIN`) with mandatory `reason → missing_points → label` JSON ordering, zero-cost ALCE-style **Citation Precision / Recall / F1** + phantom page detection, zero-cost unanswerable negative-rejection scoring, and honest `no_judgeable_context` tracking on pure raster scans.
 4. **Honest Production Cost Ledger**: `provider:model` pricing keys, cold-start token restoration on local cache hits, and explicit `?` markers (never silent `¥0`) when pricing entries are missing.
-5. **610 Deterministic Offline Tests**: Full test suite runs in ~30 seconds without network access via `httpx.MockTransport` and frozen prompt hash contracts:
+5. **619 Deterministic Offline Tests**: Full test suite runs without network access via `httpx.MockTransport` and frozen prompt hash contracts:
 
 ```bash
 uv run pytest -q
@@ -218,7 +220,7 @@ ragdoctor/
 ├── datasets/cdocrag-mini/   # 8 multi-page Chinese PDFs (39 pages) + 40 4-domain QAs + reproducible generator
 ├── examples/                # 5 lightweight sample PDFs + single-chat-key hybrid YAML pipeline example
 ├── docs/                    # Methodology guide (GUIDE.md), M2 design specs, and showcase visual assets
-├── tests/                   # 610 offline unit & end-to-end contract tests
+├── tests/                   # 619 offline unit & end-to-end contract tests
 └── Dockerfile               # Ready-to-run container image
 ```
 

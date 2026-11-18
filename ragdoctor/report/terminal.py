@@ -52,8 +52,24 @@ DEFAULT_METRIC_TABLES = (
     ("retrieval:ndcg@10", "nDCG@10 ★"),
     ("retrieval:recall@5", "Page-Recall@5"),
     ("correctness:correctness", "正确率(judge)"),
+    ("citation:citation_f1", "出处引用F1"),
     ("cost:mean_cost_rmb", "元/题"),
 )
+
+
+def normalize_metric_spec(raw: str) -> tuple[str, str]:
+    """将用户传入的指标名归一为 (table_spec, comparison_metric_key)。"""
+    cleaned = raw.strip()
+    if ":" in cleaned:
+        group, key = cleaned.split(":", 1)
+        return cleaned, key
+    if cleaned in ("correctness", "exact_rate", "abstain_rate", "rejection_rate"):
+        return f"correctness:{cleaned}", cleaned
+    if cleaned in ("citation_f1", "citation_precision", "citation_recall"):
+        return f"citation:{cleaned}", cleaned
+    if cleaned == "mean_cost_rmb":
+        return "cost:mean_cost_rmb", cleaned
+    return f"retrieval:{cleaned}", cleaned
 
 
 def missing_manifest_fields(manifest: Mapping[str, Any]) -> list[str]:
@@ -102,6 +118,8 @@ def _lookup(report: Mapping[str, Any] | None, spec: str) -> float | None:
         entry = report.get("retrieval", {}).get(key)
         return entry.get("mean") if entry else None
     if group == "correctness":
+        return report.get(key, {}).get("mean") if isinstance(report.get(key), dict) else None
+    if group == "citation":
         return report.get(key, {}).get("mean") if isinstance(report.get(key), dict) else None
     if group == "cost":
         if report.get("cost_partial"):
@@ -333,17 +351,24 @@ def render_report(
         console.print("summary.json 里没有任何管线数据")
         return
 
-    chosen_main = main_metric or manifest.get("main_metric", "ndcg@10")
-    main_spec = chosen_main if ":" in chosen_main else f"retrieval:{chosen_main}"
+    raw_main = main_metric or manifest.get("main_metric", "ndcg@10")
+    main_spec, cmp_key = normalize_metric_spec(raw_main)
 
-    console.print(f"[bold]RAGDoctor 分域体检报告[/bold] · {run_dir}")
-    comparisons = _comparison_map(summary, chosen_main)
-    tables_spec = list(DEFAULT_METRIC_TABLES)
-    if main_spec != "retrieval:ndcg@10" and not any(s == main_spec for s, _ in tables_spec):
-        tables_spec.insert(0, (main_spec, f"{chosen_main} ★"))
+    console.print(f"[bold]RAGDoctor 分域体检报告[/bold] · {run_dir.as_posix()}")
+    comparisons = _comparison_map(summary, cmp_key)
+    tables_spec = []
+    for spec, label in DEFAULT_METRIC_TABLES:
+        clean_lbl = label.replace(" ★", "")
+        tables_spec.append((spec, f"{clean_lbl} ★" if spec == main_spec else clean_lbl))
+    if not any(s == main_spec for s, _ in tables_spec):
+        tables_spec.insert(0, (main_spec, f"{cmp_key} ★"))
 
     for spec, label in tables_spec:
         if spec.startswith("correctness") and manifest.get("judge") is None:
+            continue
+        if spec.startswith("citation") and not any(
+            _lookup(r, spec) is not None for r in matrix.values()
+        ):
             continue
         if spec.startswith("cost") and not any(
             r.get("mean_cost_rmb") is not None or r.get("cost_partial") for r in matrix.values()
@@ -383,3 +408,161 @@ def render_report(
             style="dim",
         )
     )
+
+
+def render_markdown(run_dir: str | Path, *, main_metric: str | None = None) -> str:
+    """导出标准 GitHub Flavored Markdown 体检报告（适用于 GitHub PR 评论 / CI Summary）。"""
+    run_dir = Path(run_dir)
+    manifest = load_manifest(run_dir)
+    missing = missing_manifest_fields(manifest)
+    if missing:
+        raise ValueError(f"manifest.json 缺必填项 {missing}：不允许出无出处的报告")
+    summary = load_summary(run_dir)
+    pipelines, buckets, matrix = _report_matrix(summary)
+    if not pipelines:
+        return "# RAGDoctor 分域体检报告\n\nsummary.json 中无管线数据。\n"
+
+    raw_main = main_metric or manifest.get("main_metric", "ndcg@10")
+    main_spec, cmp_key = normalize_metric_spec(raw_main)
+    comparisons = _comparison_map(summary, cmp_key)
+    baseline = pipelines[0]
+
+    lines: list[str] = [
+        f"# RAGDoctor 分域体检报告 · `{run_dir.as_posix()}`",
+        "",
+        f"- **参评管线**：`{'` / `'.join(pipelines)}`",
+        f"- **评测题数**：`{manifest.get('qa_count', 0)}` 题（主指标：`{cmp_key} ★`）",
+    ]
+    judge = manifest.get("judge")
+    if judge:
+        lines.append(f"- **跨家族 Judge**：`{judge.get('model')}` (`{judge.get('correctness_prompt_version')}`)")
+    lines.append("")
+
+    conclusions = summary.get("conclusions") or {}
+    if conclusions:
+        lines.append("## 分域选型结论")
+        lines.append("")
+        for bucket, sentence in conclusions.items():
+            lbl = _BUCKET_LABELS.get(bucket, bucket)
+            prefix = f"{bucket}："
+            body = sentence[len(prefix) :] if sentence.startswith(prefix) else sentence
+            lines.append(f"- **{lbl}**：{body}")
+        lines.append("")
+
+    lines.append("## 分域指标对比矩阵")
+    lines.append("")
+    for spec, raw_lbl in DEFAULT_METRIC_TABLES:
+        clean_lbl = raw_lbl.replace(" ★", "")
+        label = f"{clean_lbl} ★" if spec == main_spec else clean_lbl
+        if spec.startswith("correctness") and judge is None:
+            continue
+        if spec.startswith(("citation", "cost")) and not any(
+            _lookup(r, spec) is not None or (spec.startswith("cost") and r.get("cost_partial"))
+            for r in matrix.values()
+        ):
+            continue
+        is_cost = spec.startswith("cost:")
+        col_headers = [_bucket_label(b, matrix.get((baseline, b)) or {}) for b in buckets]
+        lines.append(f"### {label}")
+        lines.append("")
+        lines.append("| 管线 | " + " | ".join(col_headers) + " |")
+        lines.append("| :--- | " + " | ".join("---:" for _ in buckets) + " |")
+        for name in pipelines:
+            cells: list[str] = []
+            for b in buckets:
+                rep = matrix.get((name, b))
+                partial_cost = bool(is_cost and rep and rep.get("cost_partial"))
+                val = _lookup(rep, spec)
+                cmp = None
+                exp_diff = None
+                if name != baseline:
+                    if spec == main_spec:
+                        cmp = comparisons.get((b, name, baseline))
+                        if cmp is None:
+                            fl = comparisons.get((b, baseline, name))
+                            if fl is not None:
+                                cmp = {**fl, "diff": -fl["diff"]}
+                    elif not is_cost and val is not None:
+                        base_v = _lookup(matrix.get((baseline, b)), spec)
+                        if base_v is not None:
+                            exp_diff = val - base_v
+                cells.append(
+                    _cell(
+                        val,
+                        percent=not is_cost,
+                        partial_cost=partial_cost,
+                        comparison=cmp,
+                        exploratory_diff=exp_diff,
+                    ).plain
+                )
+            lines.append(f"| **{name}** | " + " | ".join(cells) + " |")
+        lines.append("")
+
+    if judge is not None:
+        lines.append("## 失败归因三分解（总体）")
+        lines.append("")
+        lines.append("| 管线 | 正确率 | 解析丢失 `parse_loss` | 排序丢失 `rank_loss` | 命中答错 `prl` |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: |")
+        for name in pipelines:
+            f = (matrix.get((name, OVERALL_BUCKET)) or {}).get("failure") or {}
+            if f.get("answer_acc") is None:
+                continue
+            lines.append(
+                f"| **{name}** | {f['answer_acc']*100:.0f}% | {(f.get('parse_loss') or 0)*100:.0f}% | "
+                f"{(f.get('rank_loss') or 0)*100:.0f}% | {(f.get('prl') or 0)*100:.0f}% |"
+            )
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_compare_report(diff_result: Mapping[str, Any], console: Console | None = None) -> None:
+    """渲染跨实验回归对比表（ragdoctor compare <run_a> <run_b>）。"""
+    console = console or Console()
+    symbols = _symbols(console)
+    pa, pb = diff_result["pipeline_a"], diff_result["pipeline_b"]
+    ra, rb = diff_result["run_a"], diff_result["run_b"]
+    metric = diff_result["metric"]
+
+    console.print(
+        f"[bold]RAGDoctor 跨实验配对回归对比[/bold] · 指标 [cyan]{metric}[/cyan] · 共同题数 n={diff_result['shared_qids']}"
+    )
+    console.print(f"  A (基线): {ra} [{pa}]")
+    console.print(f"  B (候选): {rb} [{pb}]")
+
+    table = Table(box=box.SIMPLE_HEAVY, pad_edge=False)
+    table.add_column("分域", no_wrap=True)
+    table.add_column("共同题数", justify="right", no_wrap=True)
+    table.add_column("A 均值", justify="right", no_wrap=True)
+    table.add_column("B 均值", justify="right", no_wrap=True)
+    table.add_column("B − A (百分点)", justify="right", no_wrap=True)
+    table.add_column("95% 配对 CI", justify="right", no_wrap=True)
+    table.add_column("置换 p 值", justify="right", no_wrap=True)
+
+    for row in diff_result.get("rows", []):
+        b_lbl = _BUCKET_LABELS.get(row["bucket"], row["bucket"])
+        diff = row["diff"]
+        sign = "+" if diff >= 0 else "-"
+        marker = symbols[2]
+        style = None
+        if row["significant"]:
+            marker = symbols[0] if diff > 0 else symbols[1]
+            style = "green" if diff > 0 else "red"
+        diff_txt = Text(f"{marker} {sign}{abs(diff)*100:.1f}", style=style)
+        ci_txt = f"[{row['ci_low']*100:+.1f}, {row['ci_high']*100:+.1f}]"
+        table.add_row(
+            b_lbl,
+            str(row["n"]),
+            f"{row['mean_a']*100:.1f}%",
+            f"{row['mean_b']*100:.1f}%",
+            diff_txt,
+            ci_txt,
+            f"{row['p_value']:.4f}",
+        )
+    console.print()
+    console.print(table)
+    ca, cb, cd = diff_result.get("cost_mean_a"), diff_result.get("cost_mean_b"), diff_result.get("cost_diff")
+    if ca is not None and cb is not None and cd is not None:
+        console.print(
+            f"\n单题标准成本：A = ¥{ca:.4f} → B = ¥{cb:.4f}（变化 {cd:+.4f} 元/题）"
+        )

@@ -12,11 +12,11 @@
 
 from __future__ import annotations
 
-import itertools
 import math
-import random
 from collections.abc import Mapping, Sequence
 from typing import Literal
+
+import numpy as np
 
 # 95% 双侧正态分位数。只用于 Wilson 区间，写死避免为一个常数引入 scipy。
 _Z_95 = 1.959963984540054
@@ -62,20 +62,23 @@ def wilson_ci(successes: int, n: int, *, z: float = _Z_95) -> tuple[float, float
 def bootstrap_ci(
     values: Sequence[float], *, n_boot: int = 10_000, alpha: float = 0.05, seed: int = 0
 ) -> tuple[float, float]:
-    """均值的 percentile bootstrap 区间。重采样的单位是**题**。"""
+    """均值的 percentile bootstrap 区间（向量化实现，分批控内存）。重采样的单位是**题**。"""
     if not values:
         raise ValueError("样本为空，无法 bootstrap")
     if len(values) == 1:
         return float(values[0]), float(values[0])
-    rng = random.Random(seed)
-    n = len(values)
-    means = []
-    for _ in range(n_boot):
-        total = 0.0
-        for _ in range(n):
-            total += values[rng.randrange(n)]
-        means.append(total / n)
-    means.sort()
+    arr = np.asarray(values, dtype=np.float64)
+    n = arr.shape[0]
+    rng = np.random.default_rng(seed)
+    batch = max(1, min(n_boot, 2_000_000 // n))
+    parts: list[np.ndarray] = []
+    done = 0
+    while done < n_boot:
+        cur = min(batch, n_boot - done)
+        idx = rng.integers(0, n, size=(cur, n))
+        parts.append(arr[idx].mean(axis=1))
+        done += cur
+    means = np.sort(np.concatenate(parts)).tolist()
     return _percentile_of_sorted(means, 100 * alpha / 2), _percentile_of_sorted(
         means, 100 * (1 - alpha / 2)
     )
@@ -119,22 +122,26 @@ def paired_randomization_p(
     n = len(diffs)
     if n == 0:
         raise ValueError("样本为空，无法检验")
-    observed = abs(sum(diffs) / n)
+    diffs_arr = np.asarray(diffs, dtype=np.float64)
+    observed = float(np.abs(diffs_arr.mean()))
 
-    if n <= 18:  # 2^18 = 262144，穷举是毫秒级
-        extreme = sum(
-            1
-            for signs in itertools.product((1, -1), repeat=n)
-            if abs(sum(s * d for s, d in zip(signs, diffs, strict=True)) / n) >= observed - 1e-12
-        )
-        return extreme / 2**n
+    if n <= 18:  # 2^18 = 262144，位运算向量化穷举 < 4ms
+        bits = (np.arange(1 << n, dtype=np.uint32)[:, None] & (1 << np.arange(n, dtype=np.uint32))) > 0
+        signs = np.where(bits, 1.0, -1.0)
+        means = np.abs(signs @ diffs_arr) / n
+        extreme = int(np.sum(means >= observed - 1e-12))
+        return extreme / float(1 << n)
 
-    rng = random.Random(seed)
+    rng = np.random.default_rng(seed)
+    batch = max(1, min(n_perm, 2_000_000 // n))
     extreme = 0
-    for _ in range(n_perm):
-        total = sum(d if rng.random() < 0.5 else -d for d in diffs)
-        if abs(total / n) >= observed - 1e-12:
-            extreme += 1
+    done = 0
+    while done < n_perm:
+        cur = min(batch, n_perm - done)
+        signs = np.where(rng.random((cur, n)) < 0.5, 1.0, -1.0)
+        means = np.abs(signs @ diffs_arr) / n
+        extreme += int(np.sum(means >= observed - 1e-12))
+        done += cur
     return extreme / n_perm
 
 

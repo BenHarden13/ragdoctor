@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import httpx
@@ -52,6 +53,25 @@ class LLMReranker:
         self.timeout = timeout
         self._cache = DiskCache(cache_dir)
         self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self._transport,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop = None
 
     async def rerank(
         self, query: str, hits: list[RetrievedChunk], *, client: httpx.AsyncClient | None = None
@@ -87,19 +107,13 @@ class LLMReranker:
             )
 
         api_key = require_api_key(self.api_key_env)
-        owned = client is None
-        if client is None:
-            client = httpx.AsyncClient(timeout=self.timeout, transport=self._transport)
-        try:
-            data = await post_json(
-                client,
-                f"{self.base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                payload=payload,
-            )
-        finally:
-            if owned:
-                await client.aclose()
+        active_client = client or self._get_client()
+        data = await post_json(
+            active_client,
+            f"{self.base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            payload=payload,
+        )
 
         choices = data.get("choices") or []
         content = choices[0].get("message", {}).get("content", "") if choices else ""

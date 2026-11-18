@@ -12,6 +12,8 @@ prompt 模板一改即自动失效。
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 
 from ragdoctor.core.api import (
@@ -60,6 +62,25 @@ class DeepSeekGenerator:
         self.timeout = timeout
         self._cache = DiskCache(cache_dir)
         self._transport = transport  # 测试缝：注入 httpx.MockTransport
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self._transport,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
+        self._client_loop = None
 
     async def generate(self, question: str, contexts: list[Chunk]) -> tuple[str, TokenUsage]:
         """依据检索到的上下文回答问题，返回 (答案, 本次真实 token 消耗)。"""
@@ -90,13 +111,13 @@ class DeepSeekGenerator:
         # 结构不符（缓存文件被截断/篡改）按未命中处理，与 DiskCache 的降级策略一致
 
         api_key = require_api_key(self.api_key_env)
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self._transport) as client:
-            data = await post_json(
-                client,
-                f"{self.base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
-                payload=payload,
-            )
+        client = self._get_client()
+        data = await post_json(
+            client,
+            f"{self.base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            payload=payload,
+        )
         choices = data.get("choices") or []
         content = choices[0].get("message", {}).get("content") if choices else None
         if not isinstance(content, str) or not content:

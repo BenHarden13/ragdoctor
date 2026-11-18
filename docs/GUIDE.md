@@ -51,7 +51,7 @@ RAGDoctor 的差异化在于三点：
 git clone https://github.com/BenHarden13/ragdoctor.git
 cd ragdoctor
 uv sync
-uv run pytest        # 610 项测试全部离线，不需要任何 API key
+uv run pytest        # 619 项测试全部离线，不需要任何 API key
 ```
 
 想真正跑问答/评测，需要一个 [SiliconFlow](https://cloud.siliconflow.cn) 的 API key（向量、生成、judge 共用一个）。在项目根建 `.env`：
@@ -339,7 +339,7 @@ docs/*.pdf → 解析 → 页信号（跳过扫描页/太短页）
 2. **失败隔离分层**：genqa 窗口级、run 题级、judge 条级——任何单点失败只记档不中断整轮（一轮评测几百次调用，为一个失败扔掉全部已花的钱不可接受）；唯独建索引失败会中止该管线（后面所有题必然全失败，继续跑只是烧钱）。
 3. **续跑语义**：`runs.jsonl` 边跑边 flush；resume 只补未完成的题；qa/文档哈希不一致拒续跑。「为什么内容缓存不能替代续跑」：缓存不覆盖 parse→chunk→faiss、不记「这题永久失败」、表达不了「跳过已完成 records 只重算 evals」。
 4. **manifest = eval card**：每次 run 归档版本号（指标/judge prompt/成本口径）、git commit、价格快照、docs 哈希、种子、并发度……缺必填项 report 直接拒绝渲染。有测试断言 manifest **不含任何环境变量的值**。release 报告要能回答「这份结果是哪天、哪个 commit、哪版 prompt、按哪天的价跑出来的」。
-5. **610 项测试全部离线**（`httpx.MockTransport` 测试缝范式），clone 下来不需要任何 key 就能验证整个评测层的正确性——指标黄金数值全部用 pytrec_eval 实测钉死。
+5. **619 项测试全部离线**（`httpx.MockTransport` 测试缝范式），clone 下来不需要任何 key 就能验证整个评测层的正确性——指标黄金数值全部用 pytrec_eval 实测钉死。
 6. **一切会漂移的口径都有版本号**：`PROMPT_VERSION`、`JUDGE_PROMPT_VERSION`、`FAITHFULNESS_PROMPT_VERSION`、`METRIC_SPEC_VERSION`、`COST_SPEC_VERSION`、`prices.snapshot.yaml`。judge prompt 还有冻结哈希测试——改 prompt 必须同时改哈希和版本号，code review 一定看得到。
 7. **可复现的诚实口径**：temperature=0 但不吹「确定性」——README 主动承认服务端批处理导致的非批不变性，「可复现」承诺绑定缓存而不是绑定参数；judge 结果与 run 记录分文件，换 judge 只重写 judge 侧。
 8. **API key 只从环境变量读**，不进任何配置文件；`.env` 只接受配置类变量名，代理与证书类变量被忽略。

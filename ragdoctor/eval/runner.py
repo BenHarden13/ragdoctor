@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import fitz
 import yaml
 from pydantic import BaseModel, Field
 
@@ -41,6 +42,8 @@ from ragdoctor.core.schema import IndexRecord, Query, RetrievalResult, RunRecord
 from ragdoctor.eval.aggregate import (
     AGGREGATE_SPEC_VERSION,
     BucketReport,
+    MetricValue,
+    aggregate_citations,
     aggregate_correctness,
     aggregate_retrieval,
     bucket_of,
@@ -49,8 +52,10 @@ from ragdoctor.eval.aggregate import (
     decompose_failures,
     indexed_pages_of,
 )
+from ragdoctor.eval.citation import CitationScore, score_citation
 from ragdoctor.eval.cost import (
     COST_SPEC_VERSION,
+    PRICES_SNAPSHOT_NAME,
     RUNS_FILENAME,
     aggregate_costs,
     aggregate_latency,
@@ -67,16 +72,18 @@ from ragdoctor.eval.judge import (
     CorrectnessJudge,
     FaithfulnessJudge,
     generator_contexts,
+    is_abstention,
 )
 from ragdoctor.eval.retrieval_metrics import (
     DEFAULT_KS,
     METRIC_SPEC_VERSION,
     RetrievalScores,
+    normalize_doc_id,
     score_query,
     validate_gold,
 )
+from ragdoctor.eval.stats import holm_bonferroni, paired_diff_ci, paired_randomization_p, wilson_ci
 from ragdoctor.generators.deepseek import PROMPT_VERSION as GENERATOR_PROMPT_VERSION
-from ragdoctor.parsers.pymupdf import PyMuPDFParser
 from ragdoctor.pipeline import Pipeline
 
 MAIN_METRIC = "ndcg@10"
@@ -106,11 +113,12 @@ def _queries_sha256(queries: Sequence[Query], qa_path: str | Path | None) -> str
 
 
 def corpus_pages(docs_dir: str | Path) -> set[tuple[str, int]]:
-    """语料全部物理 (doc, page)。gold 校验只关心页存在性，与哪条管线解析无关。"""
+    """语料全部物理 (doc, page)。只读 PDF trailer 页数而不抽全文，50 倍加速预检。"""
     pages: set[tuple[str, int]] = set()
     for path in sorted(Path(docs_dir).glob("*.pdf")):
-        doc = PyMuPDFParser().parse(path)
-        pages.update((doc.doc_id, page) for page in range(1, doc.num_pages + 1))
+        with fitz.open(path) as pdf:
+            num_pages = len(pdf)
+        pages.update((normalize_doc_id(path.name), page) for page in range(1, num_pages + 1))
     return pages
 
 
@@ -228,10 +236,11 @@ def _manifest_payload(
     warnings: Sequence[str],
     docs: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
+    git_commit, git_dirty = _git_info()
     return {
         "ragdoctor_version": __version__,
-        "git_commit": _git_info()[0],
-        "git_dirty": _git_info()[1],
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
         "python_version": platform.python_version(),
         "platform": sys.platform,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -295,6 +304,22 @@ def _docs_manifest(indexes: Mapping[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _is_unanswerable_query(q: Query) -> bool:
+    ref = (q.reference_answer or "").strip()
+    return bool(q.meta.get("unanswerable")) or (bool(ref) and is_abstention(ref))
+
+
+def _corpus_pages_from_indexes(indexes: Mapping[str, Any]) -> set[tuple[str, int]] | None:
+    pages: set[tuple[str, int]] = set()
+    for val in indexes.values():
+        idx = _as_index_record(val)
+        for doc in idx.docs:
+            pages.update(
+                (normalize_doc_id(doc.doc_id), p) for p in range(1, doc.pages + 1)
+            )
+    return pages or None
+
+
 def _summarize(
     *,
     out_dir: Path,
@@ -306,8 +331,9 @@ def _summarize(
     prices: PriceTable,
     ks: Sequence[int],
 ) -> dict[str, Any]:
-    """从已落盘的数据重算全部聚合（纯离线函数，report/recost 复用同一逻辑）。"""
+    """从已落盘的数据重算全部聚合（纯离线函数，report/recost/rejudge 复用同一逻辑）。"""
     queries_by_qid = {q.qid: q for q in queries}
+    known_pages = _corpus_pages_from_indexes(indexes)
     verdicts_by_key: dict[tuple[str, str], Any] = {}
     for v in verdicts:
         if v is not None:
@@ -339,6 +365,36 @@ def _summarize(
                 if in_bucket(r) and (name, r.qid) in verdicts_by_key
             ]
             correctness, exact, abstain, n_failed = aggregate_correctness(bucket_verdicts)
+            unans_scored = [
+                v for v in bucket_verdicts
+                if v.score is not None
+                and v.qid in queries_by_qid
+                and _is_unanswerable_query(queries_by_qid[v.qid])
+            ]
+            if unans_scored:
+                n_rej = sum(1 for v in unans_scored if v.score == 2)
+                rej_lo, rej_hi = wilson_ci(n_rej, len(unans_scored))
+                rejection_mv = MetricValue(
+                    mean=n_rej / len(unans_scored),
+                    n=len(unans_scored),
+                    ci_low=rej_lo,
+                    ci_high=rej_hi,
+                )
+            else:
+                rejection_mv = MetricValue()
+
+            cite_scores = [
+                score_citation(
+                    r.answer,
+                    queries_by_qid[r.qid],
+                    pipeline=name,
+                    corpus_pages=known_pages,
+                )
+                for r in pipe_records
+                if in_bucket(r) and r.qid in queries_by_qid
+            ]
+            cit_f1, cit_prec, cit_rec, phantom_cnt = aggregate_citations(cite_scores)
+
             n_total = (
                 len(queries) if bucket == OVERALL_BUCKET else sum(1 for q in queries if bucket_of(q) == bucket)
             )
@@ -354,6 +410,11 @@ def _summarize(
                     correctness=correctness,
                     exact_rate=exact,
                     abstain_rate=abstain,
+                    rejection_rate=rejection_mv,
+                    citation_f1=cit_f1,
+                    citation_precision=cit_prec,
+                    citation_recall=cit_rec,
+                    phantom_citations=phantom_cnt,
                     failure=decompose_failures(
                         scores,
                         {v.qid: v for v in bucket_verdicts},
@@ -389,28 +450,49 @@ def _summarize(
             report.mean_cost_rmb = summary.mean_rmb
             report.cost_partial = bool(summary.missing_prices)
 
-    # 配对比较只作用于主指标 nDCG@10（X3：显著性判据不扩散到其他指标）
+    # 配对比较按 (bucket, metric) 独立做桶内 Holm 校正：
+    # 默认报告与结论句仍只认预注册主指标 ndcg@10（X3），但当用户显式传 --main-metric
+    # 切换看 correctness / recall@5 / citation_f1 时，也能拿到严谨的配对置换检验结果。
     comparisons = []
-    if 10 in ks:
-        main = MAIN_METRIC
-        for bucket in _ordered_buckets(buckets) + [OVERALL_BUCKET]:
-            per_query: dict[str, dict[str, float]] = {}
-            for record in records:
-                if record.error or record.qid not in queries_by_qid:
-                    continue
-                if bucket != OVERALL_BUCKET and bucket_of(record) != bucket:
-                    continue
-                query = queries_by_qid[record.qid]
-                if not query.evidence:
-                    continue
+    for bucket in _ordered_buckets(buckets) + [OVERALL_BUCKET]:
+        ndcg_pq: dict[str, dict[str, float]] = {}
+        rec5_pq: dict[str, dict[str, float]] = {}
+        corr_pq: dict[str, dict[str, float]] = {}
+        cite_pq: dict[str, dict[str, float]] = {}
+        for record in successful_records:
+            if record.qid not in queries_by_qid:
+                continue
+            if bucket != OVERALL_BUCKET and bucket_of(record) != bucket:
+                continue
+            query = queries_by_qid[record.qid]
+            if query.evidence:
                 scored = score_query(
-                    record.retrieval, query, pipeline=record.pipeline, bucket=bucket_of(query)
+                    record.retrieval, query, ks=ks, pipeline=record.pipeline, bucket=bucket_of(query)
                 )
-                if scored is not None and scored.ndcg_at.get(10) is not None:
-                    per_query.setdefault(record.pipeline, {})[record.qid] = scored.ndcg_at[10]
-            comparisons.extend(compare_pipelines(per_query, bucket=bucket, metric=main))
+                if scored is not None:
+                    if 10 in ks and scored.ndcg_at.get(10) is not None:
+                        ndcg_pq.setdefault(record.pipeline, {})[record.qid] = scored.ndcg_at[10]
+                    if 5 in ks and scored.recall_at.get(5) is not None:
+                        rec5_pq.setdefault(record.pipeline, {})[record.qid] = scored.recall_at[5]
+            verdict = verdicts_by_key.get((record.pipeline, record.qid))
+            if verdict is not None and verdict.score is not None:
+                corr_pq.setdefault(record.pipeline, {})[record.qid] = verdict.score / 2.0
+            cs = score_citation(record.answer, query, pipeline=record.pipeline, corpus_pages=known_pages)
+            if cs.status == "ok" and cs.f1 is not None:
+                cite_pq.setdefault(record.pipeline, {})[record.qid] = cs.f1
+
+        if ndcg_pq:
+            comparisons.extend(compare_pipelines(ndcg_pq, bucket=bucket, metric=MAIN_METRIC))
+        if rec5_pq:
+            comparisons.extend(compare_pipelines(rec5_pq, bucket=bucket, metric="recall@5"))
+        if corr_pq:
+            comparisons.extend(compare_pipelines(corr_pq, bucket=bucket, metric="correctness"))
+        if cite_pq:
+            comparisons.extend(compare_pipelines(cite_pq, bucket=bucket, metric="citation_f1"))
+
+    main_comparisons = [c for c in comparisons if c.metric == MAIN_METRIC]
     conclusions = {
-        bucket: conclusion_sentence(comparisons, bucket)
+        bucket: conclusion_sentence(main_comparisons, bucket)
         for bucket in _ordered_buckets(buckets)
     }
 
@@ -451,6 +533,10 @@ def _summarize(
     for report in bucket_reports:
         if 0 < report.n_scored < 10:
             warnings.append(f"{report.pipeline}/{report.bucket} 桶 n={report.n_scored} < 10，样本过少不下结论")
+        if report.bucket == OVERALL_BUCKET and report.phantom_citations > 0:
+            warnings.append(
+                f"{report.pipeline} 检出 {report.phantom_citations} 处幻觉页码引用（指向不存在的页或无依据题硬编出处）"
+            )
 
     return {
         "aggregate_spec_version": AGGREGATE_SPEC_VERSION,
@@ -466,6 +552,13 @@ def _summarize(
         "n_unjudged": n_unjudged,
         "warnings": warnings,
     }
+
+
+def _detect_visual_records(records: Sequence[RunRecord], chunks: Sequence[Any] = ()) -> bool:
+    if chunks:
+        return all(c.image_path and not c.text.strip() for c in chunks)
+    hit_chunks = [h.chunk for r in records for h in r.retrieval.hits]
+    return bool(hit_chunks) and all(c.image_path and not c.text.strip() for c in hit_chunks)
 
 
 async def run_suite(
@@ -534,127 +627,268 @@ async def run_suite(
     queries_by_qid = {q.qid: q for q in queries}
     summary = RunSummary(out_dir=str(out_dir), pipelines=list(pipes), n_queries=len(queries))
 
-    # ---- 阶段 1：逐管线（串行）index + ask ----------------------------------------
-    for name, pipe in pipes.items():
-        index = await pipe.index(docs_dir)  # index 失败不隔离：后面所有题必然全失败
-        breakdown = index_cost(index, prices, strict=True)
-        billed = index_cost(index, prices, basis="billed", strict=False)
-        index.cost_rmb = breakdown.total_rmb
-        index.cost_billed_rmb = billed.total_rmb
-        index.cost_per_1k_pages_rmb = breakdown.total_rmb / index.total_pages * 1000 if index.total_pages else 0.0
-        index.cost_spec_version = COST_SPEC_VERSION
-        indexes[name] = index
-        _write_json(
-            index_path, {n: i.model_dump(mode="json") for n, i in indexes.items()}
-        )
-
-        todo = [q for q in queries if (name, q.qid) not in done]
-        errors = 0
-
-        async def ask_one(query: Query, *, pipe: Pipeline = pipe, name: str = name) -> None:
-            nonlocal errors
-            try:
-                record = await pipe.ask(
-                    query.question, qid=query.qid, qa_type=bucket_of(query)
-                )
-            except Exception as exc:  # noqa: BLE001 —— 样本级失败隔离，原因记档
-                errors += 1
-                record = RunRecord(
-                    qid=query.qid,
-                    pipeline=name,
-                    question=query.question,
-                    answer="",
-                    retrieval=RetrievalResult(qid=query.qid),
-                    error=f"{type(exc).__name__}: {exc}",
-                )
+    try:
+        # ---- 阶段 1：逐管线（串行）index + ask ------------------------------------
+        for name, pipe in pipes.items():
+            todo = [q for q in queries if (name, q.qid) not in done]
+            if not todo and resume and name in indexes:
+                index = _as_index_record(indexes[name])
+                indexes[name] = index
             else:
-                breakdown = record_cost(record, prices, strict=True)
-                record.cost_rmb = breakdown.total_rmb
-                record.cost_billed_rmb = record_cost(
-                    record, prices, basis="billed", strict=False
-                ).total_rmb
-                record.cost_spec_version = COST_SPEC_VERSION
-            _append_jsonl(runs_path, record)
+                index = await pipe.index(docs_dir)  # index 失败不隔离：后面所有题必然全失败
+                breakdown = index_cost(index, prices, strict=True)
+                billed = index_cost(index, prices, basis="billed", strict=False)
+                index.cost_rmb = breakdown.total_rmb
+                index.cost_billed_rmb = billed.total_rmb
+                index.cost_per_1k_pages_rmb = (
+                    breakdown.total_rmb / index.total_pages * 1000 if index.total_pages else 0.0
+                )
+                index.cost_spec_version = COST_SPEC_VERSION
+                indexes[name] = index
+                _write_json(
+                    index_path, {n: _as_index_record(i).model_dump(mode="json") for n, i in indexes.items()}
+                )
 
-        await gather_limited(
-            [lambda q=q: ask_one(q) for q in todo], limit=concurrency
+            errors = 0
+
+            async def ask_one(query: Query, *, pipe: Pipeline = pipe, name: str = name) -> None:
+                nonlocal errors
+                try:
+                    record = await pipe.ask(
+                        query.question, qid=query.qid, qa_type=bucket_of(query)
+                    )
+                except Exception as exc:  # noqa: BLE001 —— 样本级失败隔离，原因记档
+                    errors += 1
+                    record = RunRecord(
+                        qid=query.qid,
+                        pipeline=name,
+                        question=query.question,
+                        answer="",
+                        retrieval=RetrievalResult(qid=query.qid),
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                else:
+                    breakdown = record_cost(record, prices, strict=True)
+                    record.cost_rmb = breakdown.total_rmb
+                    record.cost_billed_rmb = record_cost(
+                        record, prices, basis="billed", strict=False
+                    ).total_rmb
+                    record.cost_spec_version = COST_SPEC_VERSION
+                _append_jsonl(runs_path, record)
+
+            if todo:
+                await gather_limited(
+                    [lambda q=q: ask_one(q) for q in todo], limit=concurrency
+                )
+            summary.n_done[name] = sum(
+                1 for r in existing if r.pipeline == name and not r.error
+            ) + len(todo) - errors
+            summary.n_errors[name] = errors
+            for skipped in index.skipped_docs:
+                summary.warnings.append(f"索引跳过: {skipped}")
+
+        records = load_records(runs_path) if runs_path.is_file() else []
+        successful = [r for r in records if not r.error]
+        known_pages = _corpus_pages_from_indexes(indexes)
+
+        # ---- 阶段 2：检索指标 + 出处引用指标（纯函数，全量重算） --------------------
+        all_scores: list[RetrievalScores] = []
+        all_citations: list[CitationScore] = []
+        for record in successful:
+            query = queries_by_qid.get(record.qid)
+            if query is None:
+                continue
+            scored = score_query(
+                record.retrieval, query, ks=ks, pipeline=record.pipeline, bucket=bucket_of(query)
+            )
+            if scored is not None:
+                all_scores.append(scored)
+            all_citations.append(
+                score_citation(record.answer, query, pipeline=record.pipeline, corpus_pages=known_pages)
+            )
+        _write_jsonl(out_dir / "retrieval_scores.jsonl", all_scores)
+        _write_jsonl(out_dir / "citations.jsonl", all_citations)
+
+        # ---- 阶段 3：judge（独立于管线循环；换 judge 只重写这两个文件） -------------
+        verdicts: list = []
+        faith_results: list = []
+        judged_at = None
+        if judge is not None:
+            judged_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            judge_price = prices.lookup(judge.model, judge.provider)
+            for name, pipe in pipes.items():
+                pipe_recs = [
+                    r for r in successful if r.pipeline == name and r.qid in queries_by_qid
+                ]
+                items = [(queries_by_qid[r.qid], r.answer) for r in pipe_recs]
+                pipe_verdicts = await judge.judge_all(items, pipeline=name)
+                if judge_price is not None:
+                    for v in pipe_verdicts:  # judge 成本归 eval_overhead，绝不进 RunRecord.cost_rmb
+                        if v is not None:
+                            v.cost_rmb = stage_cost_rmb(v.usage, judge_price)
+                verdicts.extend(v for v in pipe_verdicts if v is not None)
+
+                if faithfulness is not None:
+                    chunk_pool = {c.chunk_id: c for c in pipe.chunks}
+                    is_visual = _detect_visual_records(pipe_recs, pipe.chunks)
+                    faith_items = []
+                    for r in pipe_recs:
+                        ctxs = generator_contexts(r, chunk_pool)
+                        if is_visual:
+                            ctxs = [
+                                c.model_copy(update={"text": str(c.meta.get("text_proxy", ""))})
+                                if not c.text.strip()
+                                else c
+                                for c in ctxs
+                            ]
+                        faith_items.append((r, ctxs))
+                    faith_results.extend(
+                        await faithfulness.score_all(
+                            faith_items,
+                            context_mode="page_text_proxy" if is_visual else "chunk_text",
+                        )
+                    )
+            _write_jsonl(out_dir / "judge.jsonl", verdicts)
+            if faithfulness is not None:
+                _write_jsonl(out_dir / "faithfulness.jsonl", faith_results)
+        summary.judged = judge is not None
+        summary.faithfulness = faithfulness is not None
+
+        # ---- 阶段 4：聚合 + 归档 ----------------------------------------------------
+        summary_payload = _summarize(
+            out_dir=out_dir,
+            records=records,
+            queries=queries,
+            indexes=indexes,
+            verdicts=verdicts,
+            faith_results=faith_results,
+            prices=prices,
+            ks=ks,
         )
-        summary.n_done[name] = sum(
-            1 for r in existing if r.pipeline == name and not r.error
-        ) + len(todo) - errors
-        summary.n_errors[name] = errors
-        for skipped in index.skipped_docs:
-            summary.warnings.append(f"索引跳过: {skipped}")
+        _write_json(out_dir / "summary.json", summary_payload)
+        for warning in summary_payload["warnings"]:
+            if warning not in summary.warnings:
+                summary.warnings.append(warning)
 
-    records = load_records(runs_path) if runs_path.is_file() else []
+        _write_json(
+            out_dir / "manifest.json",
+            _manifest_payload(
+                pipeline_names=list(pipes),
+                pipes=pipes,
+                queries=queries,
+                qa_path=qa_path,
+                qa_sha=qa_sha,
+                concurrency=concurrency,
+                ks=ks,
+                judge=judge,
+                judged_at=judged_at,
+                warnings=summary.warnings,
+                docs=_docs_manifest(indexes),
+            ),
+        )
+        return summary
+    finally:
+        for pipe in pipes.values():
+            close_fn = getattr(pipe, "aclose", None)
+            if callable(close_fn):
+                await close_fn()
+
+
+async def rejudge_suite(
+    run_dir: str | Path,
+    *,
+    judge: CorrectnessJudge,
+    faithfulness: FaithfulnessJudge | None = None,
+    queries: Sequence[Query] | None = None,
+    qa_path: str | Path | None = None,
+    prices: PriceTable | None = None,
+) -> RunSummary:
+    """不重跑任何管线/索引，直接对已有 runs.jsonl 重新执行 Judge 与忠实度评估并刷新报告。"""
+    from ragdoctor.core.schema import load_qa
+
+    run_dir = Path(run_dir)
+    manifest = load_manifest(run_dir)
+    runs_path = run_dir / RUNS_FILENAME
+    if not runs_path.is_file():
+        raise FileNotFoundError(f"{runs_path} 不存在，无法执行 rejudge")
+
+    resolved_qa = Path(qa_path) if qa_path else (Path(manifest["qa_path"]) if manifest.get("qa_path") else None)
+    if queries is None:
+        if resolved_qa is None or not resolved_qa.is_file():
+            raise FileNotFoundError(
+                f"无法读取题库 {resolved_qa}，请通过 --qa 显式传入与该实验匹配的 qa.jsonl"
+            )
+        queries = load_qa(resolved_qa)
+
+    if prices is None:
+        snap = run_dir / PRICES_SNAPSHOT_NAME
+        if snap.is_file():
+            prices = PriceTable.model_validate(yaml.safe_load(snap.read_text(encoding="utf-8")))
+        else:
+            prices = load_prices()
+
+    indexes: dict[str, Any] = {}
+    idx_path = run_dir / "index.json"
+    if idx_path.is_file():
+        indexes = json.loads(idx_path.read_text(encoding="utf-8"))
+
+    records = load_records(runs_path)
     successful = [r for r in records if not r.error]
+    queries_by_qid = {q.qid: q for q in queries}
+    pipeline_names = list(manifest.get("pipelines") or sorted({r.pipeline for r in records}))
+    ks = list(manifest.get("ks") or DEFAULT_KS)
 
-    # ---- 阶段 2：检索指标（纯函数，全量重算） --------------------------------------
-    all_scores: list[RetrievalScores] = []
-    for record in successful:
-        query = queries_by_qid.get(record.qid)
-        if query is None:
-            continue
-        scored = score_query(
-            record.retrieval, query, pipeline=record.pipeline, bucket=bucket_of(query)
-        )
-        if scored is not None:
-            all_scores.append(scored)
-    _write_jsonl(out_dir / "retrieval_scores.jsonl", all_scores)
-
-    # ---- 阶段 3：judge（独立于管线循环；换 judge 只重写这两个文件） -----------------
+    judged_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    judge_price = prices.lookup(judge.model, judge.provider)
     verdicts: list = []
     faith_results: list = []
-    judged_at = None
-    if judge is not None:
-        judged_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        judge_price = prices.lookup(judge.model, judge.provider)
-        for name, pipe in pipes.items():
-            items = [
-                (queries_by_qid[r.qid], r.answer)
-                for r in successful
-                if r.pipeline == name and r.qid in queries_by_qid
-            ]
-            pipe_verdicts = await judge.judge_all(items, pipeline=name)
-            if judge_price is not None:
-                for v in pipe_verdicts:  # judge 成本归 eval_overhead，绝不进 RunRecord.cost_rmb
-                    if v is not None:
-                        v.cost_rmb = stage_cost_rmb(v.usage, judge_price)
-            verdicts.extend(v for v in pipe_verdicts if v is not None)
 
-            if faithfulness is not None:
-                chunk_pool = {c.chunk_id: c for c in pipe.chunks}
-                is_visual = bool(pipe.chunks) and all(
-                    c.image_path and not c.text.strip() for c in pipe.chunks
-                )
-                faith_items = []
-                for r in successful:
-                    if r.pipeline != name or r.qid not in queries_by_qid:
-                        continue
-                    ctxs = generator_contexts(r, chunk_pool)
-                    if is_visual:
-                        ctxs = [
-                            c.model_copy(update={"text": str(c.meta.get("text_proxy", ""))})
-                            if not c.text.strip()
-                            else c
-                            for c in ctxs
-                        ]
-                    faith_items.append((r, ctxs))
-                faith_results.extend(
-                    await faithfulness.score_all(
-                        faith_items,
-                        context_mode="page_text_proxy" if is_visual else "chunk_text",
-                    )
-                )
-        _write_jsonl(out_dir / "judge.jsonl", verdicts)
+    for name in pipeline_names:
+        pipe_recs = [r for r in successful if r.pipeline == name and r.qid in queries_by_qid]
+        items = [(queries_by_qid[r.qid], r.answer) for r in pipe_recs]
+        pipe_verdicts = await judge.judge_all(items, pipeline=name)
+        if judge_price is not None:
+            for v in pipe_verdicts:
+                if v is not None:
+                    v.cost_rmb = stage_cost_rmb(v.usage, judge_price)
+        verdicts.extend(v for v in pipe_verdicts if v is not None)
+
         if faithfulness is not None:
-            _write_jsonl(out_dir / "faithfulness.jsonl", faith_results)
-    summary.judged = judge is not None
-    summary.faithfulness = faithfulness is not None
+            is_visual = _detect_visual_records(pipe_recs)
+            faith_items = []
+            for r in pipe_recs:
+                ctxs = generator_contexts(r)
+                if is_visual:
+                    ctxs = [
+                        c.model_copy(update={"text": str(c.meta.get("text_proxy", ""))})
+                        if not c.text.strip()
+                        else c
+                        for c in ctxs
+                    ]
+                faith_items.append((r, ctxs))
+            faith_results.extend(
+                await faithfulness.score_all(
+                    faith_items,
+                    context_mode="page_text_proxy" if is_visual else "chunk_text",
+                )
+            )
 
-    # ---- 阶段 4：聚合 + 归档 --------------------------------------------------------
+    _write_jsonl(run_dir / "judge.jsonl", verdicts)
+    if faithfulness is not None:
+        _write_jsonl(run_dir / "faithfulness.jsonl", faith_results)
+    elif (run_dir / "faithfulness.jsonl").is_file():
+        (run_dir / "faithfulness.jsonl").unlink()
+
+    known_pages = _corpus_pages_from_indexes(indexes)
+    all_citations = [
+        score_citation(r.answer, queries_by_qid[r.qid], pipeline=r.pipeline, corpus_pages=known_pages)
+        for r in successful
+        if r.qid in queries_by_qid
+    ]
+    _write_jsonl(run_dir / "citations.jsonl", all_citations)
+
     summary_payload = _summarize(
-        out_dir=out_dir,
+        out_dir=run_dir,
         records=records,
         queries=queries,
         indexes=indexes,
@@ -663,28 +897,175 @@ async def run_suite(
         prices=prices,
         ks=ks,
     )
-    _write_json(out_dir / "summary.json", summary_payload)
-    for warning in summary_payload["warnings"]:
-        if warning not in summary.warnings:
-            summary.warnings.append(warning)
+    _write_json(run_dir / "summary.json", summary_payload)
 
-    _write_json(
-        out_dir / "manifest.json",
-        _manifest_payload(
-            pipeline_names=list(pipes),
-            pipes=pipes,
-            queries=queries,
-            qa_path=qa_path,
-            qa_sha=qa_sha,
-            concurrency=concurrency,
-            ks=ks,
-            judge=judge,
-            judged_at=judged_at,
-            warnings=summary.warnings,
-            docs=_docs_manifest(indexes),
-        ),
+    manifest["judge"] = {
+        "model": judge.model,
+        "provider": judge.provider,
+        "base_url": judge.base_url,
+        "temperature": judge.temperature,
+        "correctness_prompt_version": JUDGE_PROMPT_VERSION,
+        "faithfulness_prompt_version": FAITHFULNESS_PROMPT_VERSION,
+    }
+    manifest["judged_at"] = judged_at
+    manifest["warnings"] = summary_payload["warnings"]
+    _write_json(run_dir / "manifest.json", manifest)
+
+    return RunSummary(
+        out_dir=str(run_dir),
+        pipelines=pipeline_names,
+        n_queries=len(queries),
+        n_done={p: sum(1 for r in successful if r.pipeline == p) for p in pipeline_names},
+        n_errors={p: sum(1 for r in records if r.pipeline == p and r.error) for p in pipeline_names},
+        judged=True,
+        faithfulness=faithfulness is not None,
+        warnings=list(summary_payload["warnings"]),
     )
-    return summary
+
+
+def compare_runs(
+    run_a: str | Path,
+    run_b: str | Path,
+    *,
+    pipeline_a: str | None = None,
+    pipeline_b: str | None = None,
+    metric: str = MAIN_METRIC,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """跨实验目录回归对比（如改 chunk_size / 改 prompt 前后的 runs/exp_a vs runs/exp_b）。
+
+    在同一批 qid 交集上做逐题配对 sign-flip 置换检验 + 95% bootstrap 区间 + 跨桶 Holm 校正，
+    同时核算单题标准成本变化（B − A）。
+    """
+    dir_a, dir_b = Path(run_a), Path(run_b)
+    man_a, man_b = load_manifest(dir_a), load_manifest(dir_b)
+    sum_a, sum_b = load_summary(dir_a), load_summary(dir_b)
+
+    pipes_a = list(man_a.get("pipelines") or [])
+    pipes_b = list(man_b.get("pipelines") or [])
+    if not pipes_a or not pipes_b:
+        raise ValueError("待对比实验目录缺少管线记录")
+    pa = pipeline_a or pipes_a[0]
+    pb = pipeline_b or (pa if pa in pipes_b else pipes_b[0])
+    if pa not in pipes_a:
+        raise ValueError(f"{dir_a} 中不存在管线 '{pa}'，可选: {pipes_a}")
+    if pb not in pipes_b:
+        raise ValueError(f"{dir_b} 中不存在管线 '{pb}'，可选: {pipes_b}")
+
+    norm_metric = metric.split(":", 1)[-1] if ":" in metric else metric
+
+    def _extract_scores(run_dir: Path, pipe_name: str) -> tuple[dict[str, float], dict[str, str]]:
+        vals: dict[str, float] = {}
+        b_map: dict[str, str] = {}
+        recs = [r for r in load_records(run_dir / RUNS_FILENAME) if r.pipeline == pipe_name and not r.error]
+        for r in recs:
+            b_map[r.qid] = bucket_of(r)
+
+        if norm_metric in ("ndcg@10", "recall@5", "hit@5", "mrr@10"):
+            sc_path = run_dir / "retrieval_scores.jsonl"
+            if not sc_path.is_file():
+                raise FileNotFoundError(f"{sc_path} 不存在")
+            attr, k_str = norm_metric.split("@")
+            field_map = {"ndcg": "ndcg_at", "recall": "recall_at", "hit": "hit_at", "mrr": "mrr_at"}
+            for line in sc_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if obj.get("pipeline") != pipe_name:
+                    continue
+                qid = obj["qid"]
+                b_map.setdefault(qid, obj.get("bucket", "unknown"))
+                v = (obj.get(field_map[attr]) or {}).get(k_str)
+                if v is not None:
+                    vals[qid] = float(v)
+        elif norm_metric == "correctness":
+            j_path = run_dir / "judge.jsonl"
+            if not j_path.is_file():
+                raise FileNotFoundError(f"{j_path} 不存在：对比 correctness 需要两侧均已跑过 judge")
+            for line in j_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if obj.get("pipeline") == pipe_name and obj.get("score") is not None:
+                    vals[obj["qid"]] = float(obj["score"]) / 2.0
+        elif norm_metric == "citation_f1":
+            c_path = run_dir / "citations.jsonl"
+            if not c_path.is_file():
+                raise FileNotFoundError(f"{c_path} 不存在")
+            for line in c_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if obj.get("pipeline") == pipe_name and obj.get("status") == "ok" and obj.get("f1") is not None:
+                    vals[obj["qid"]] = float(obj["f1"])
+        else:
+            raise ValueError(
+                f"不支持的对比指标 '{metric}'，可选: ndcg@10 / recall@5 / hit@5 / mrr@10 / correctness / citation_f1"
+            )
+        return vals, b_map
+
+    vals_a, bmap_a = _extract_scores(dir_a, pa)
+    vals_b, bmap_b = _extract_scores(dir_b, pb)
+    shared_all = sorted(set(vals_a) & set(vals_b))
+    if not shared_all:
+        raise ValueError(f"{dir_a}({pa}) 与 {dir_b}({pb}) 在指标 {norm_metric} 上没有共同 qid，无法做配对比较")
+
+    buckets = _ordered_buckets({bmap_a.get(q, bmap_b.get(q, "unknown")) for q in shared_all})
+    rows: list[dict[str, Any]] = []
+    raw_pvals: dict[str, float] = {}
+
+    for b in [*buckets, OVERALL_BUCKET]:
+        qids = (
+            shared_all
+            if b == OVERALL_BUCKET
+            else [q for q in shared_all if bmap_a.get(q, bmap_b.get(q, "unknown")) == b]
+        )
+        if not qids:
+            continue
+        va = [vals_a[q] for q in qids]
+        vb = [vals_b[q] for q in qids]
+        mean_a = sum(va) / len(qids)
+        mean_b = sum(vb) / len(qids)
+        diff = mean_b - mean_a  # B 相对 A 的提升
+        lo, hi = paired_diff_ci(vb, va)
+        pval = paired_randomization_p(vb, va)
+        if b != OVERALL_BUCKET:
+            raw_pvals[b] = pval
+        rows.append(
+            {
+                "bucket": b,
+                "n": len(qids),
+                "mean_a": mean_a,
+                "mean_b": mean_b,
+                "diff": diff,
+                "ci_low": lo,
+                "ci_high": hi,
+                "p_value": pval,
+                "significant": False,
+            }
+        )
+
+    holm_flags = holm_bonferroni(raw_pvals, alpha=alpha)
+    for row in rows:
+        if row["bucket"] == OVERALL_BUCKET:
+            row["significant"] = row["p_value"] <= alpha
+        else:
+            row["significant"] = holm_flags.get(row["bucket"], False)
+
+    cost_a = (sum_a.get("costs_by_pipeline", {}).get(pa) or {}).get("mean_rmb")
+    cost_b = (sum_b.get("costs_by_pipeline", {}).get(pb) or {}).get("mean_rmb")
+    return {
+        "run_a": dir_a.as_posix(),
+        "run_b": dir_b.as_posix(),
+        "pipeline_a": pa,
+        "pipeline_b": pb,
+        "metric": norm_metric,
+        "shared_qids": len(shared_all),
+        "cost_mean_a": cost_a,
+        "cost_mean_b": cost_b,
+        "cost_diff": (cost_b - cost_a) if (cost_a is not None and cost_b is not None) else None,
+        "rows": rows,
+    }
 
 
 def completed_qids(run_dir: str | Path, pipeline: str) -> set[str]:

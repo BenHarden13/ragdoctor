@@ -409,6 +409,9 @@ def _lookup(report: dict | None, spec: str) -> float | None:
     if group == "correctness":
         entry = report.get(key)
         return entry.get("mean") if isinstance(entry, dict) else None
+    if group == "citation":
+        entry = report.get(key)
+        return entry.get("mean") if isinstance(entry, dict) else None
     if group == "cost":
         if report.get("cost_partial"):
             return None
@@ -424,19 +427,23 @@ def _table_views(
     comparisons: dict,
     main_spec: str,
 ) -> list[dict]:
-    specs = [
-        ("retrieval:ndcg@10", "nDCG@10 ★"),
+    base_specs = [
+        ("retrieval:ndcg@10", "nDCG@10"),
         ("retrieval:recall@5", "Page-Recall@5"),
         ("correctness:correctness", "正确率(judge)"),
+        ("citation:citation_f1", "出处引用F1"),
         ("cost:mean_cost_rmb", "元/题"),
     ]
-    if main_spec != "retrieval:ndcg@10" and not any(s == main_spec for s, _ in specs):
+    specs = [
+        (s, f"{lbl} ★" if s == main_spec else lbl) for s, lbl in base_specs
+    ]
+    if not any(s == main_spec for s, _ in specs):
         specs.insert(0, (main_spec, f"{main_spec.split(':', 1)[-1]} ★"))
     views: list[dict] = []
     baseline = pipelines[0] if pipelines else ""
     for spec, label in specs:
         is_cost = spec.startswith("cost:")
-        if spec.startswith("correctness") and not any(
+        if spec.startswith(("correctness", "citation")) and not any(
             _lookup(matrix.get((p, b)), spec) is not None for p in pipelines for b in buckets
         ):
             continue
@@ -859,12 +866,14 @@ def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
     if not pipelines:
         pipelines = list(manifest.get("pipelines", []))
 
-    chosen_main = main_metric or manifest.get("main_metric", "ndcg@10")
-    main_spec = chosen_main if ":" in chosen_main else f"retrieval:{chosen_main}"
+    from ragdoctor.report.terminal import normalize_metric_spec
+
+    raw_main = main_metric or manifest.get("main_metric", "ndcg@10")
+    main_spec, cmp_key = normalize_metric_spec(raw_main)
 
     comparisons = {}
     for c in summary.get("comparisons", []):
-        if c.get("metric") == chosen_main:
+        if c.get("metric") == cmp_key:
             comparisons[(c["bucket"], c["pipeline_a"], c["pipeline_b"])] = c
 
     queries = {}
@@ -902,7 +911,7 @@ def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
     return template.render(
         run_dir=run_dir.as_posix(),
         manifest=manifest,
-        main_metric=chosen_main,
+        main_metric=cmp_key,
         judge=manifest.get("judge"),
         pipelines=pipelines,
         baseline=pipelines[0] if pipelines else "",

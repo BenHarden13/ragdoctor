@@ -40,7 +40,7 @@ def maxsim_score(query_mat: np.ndarray, doc_mat: np.ndarray) -> float:
 
 
 class MaxSimRetriever:
-    """面向 ColQwen 多向量页面表示的内存精确检索器。"""
+    """面向 ColQwen 多向量页面表示的内存精确检索器（预打包连续 3D 张量，单次 BLAS 批量检索）。"""
 
     def __init__(self, top_k: int = 5) -> None:
         if top_k < 1:
@@ -48,6 +48,10 @@ class MaxSimRetriever:
         self.top_k = top_k
         self._chunks: list[Chunk] = []
         self._doc_mats: list[np.ndarray] = []
+        self._doc_flat: np.ndarray | None = None
+        self._valid_mask: np.ndarray | None = None
+        self._n_docs: int = 0
+        self._max_patches: int = 0
         self._dim: int = 0
 
     def build(self, chunks: list[Chunk], vectors: Sequence[Any]) -> None:
@@ -62,6 +66,19 @@ class MaxSimRetriever:
         self._dim = next(iter(dims))
         self._chunks = list(chunks)
         self._doc_mats = mats
+        self._n_docs = len(mats)
+        lengths = [m.shape[0] for m in mats]
+        self._max_patches = max(lengths)
+        tensor = np.zeros((self._n_docs, self._max_patches, self._dim), dtype=np.float32)
+        equal_len = len(set(lengths)) == 1
+        mask = None if equal_len else np.zeros((self._n_docs, self._max_patches), dtype=bool)
+        for i, m in enumerate(mats):
+            cnt = m.shape[0]
+            tensor[i, :cnt, :] = m
+            if mask is not None:
+                mask[i, :cnt] = True
+        self._doc_flat = np.ascontiguousarray(tensor.reshape(self._n_docs * self._max_patches, self._dim))
+        self._valid_mask = mask
 
     def search(
         self,
@@ -70,22 +87,23 @@ class MaxSimRetriever:
         *,
         query_text: str = "",
     ) -> list[RetrievedChunk]:
-        if not self._doc_mats:
+        if self._doc_flat is None or not self._doc_mats:
             raise RuntimeError("索引尚未构建，请先调用 build()")
         k = self.top_k if top_k is None else top_k
         if k < 1:
             raise ValueError(f"top_k 必须为正数，得到 {k}")
-        q_mat = _as_2d_normed(query_vector)
+        q_mat = np.ascontiguousarray(_as_2d_normed(query_vector))
         if q_mat.shape[1] != self._dim:
             raise ValueError(f"查询向量维度 {q_mat.shape[1]} 与索引维度 {self._dim} 不匹配")
 
-        scored = [
-            (maxsim_score(q_mat, d_mat), idx)
-            for idx, d_mat in enumerate(self._doc_mats)
-        ]
-        scored.sort(key=lambda pair: (-pair[0], pair[1]))
-        top = scored[: min(k, len(scored))]
+        # 单次 SGEMM 计算全部页面所有 patch 与全部查询 token 的内积: (N*M, D) @ (D, Q) -> (N, M, Q)
+        sims = (self._doc_flat @ q_mat.T).reshape(self._n_docs, self._max_patches, q_mat.shape[0])
+        if self._valid_mask is not None:
+            sims = np.where(self._valid_mask[:, :, None], sims, -np.inf)
+        scores_arr = sims.max(axis=1).mean(axis=1)
+
+        order = np.argsort(-scores_arr, kind="mergesort")[: min(k, self._n_docs)]
         return [
-            RetrievedChunk(chunk=self._chunks[idx], score=score, rank=rank)
-            for rank, (score, idx) in enumerate(top, start=1)
+            RetrievedChunk(chunk=self._chunks[int(idx)], score=float(scores_arr[int(idx)]), rank=rank)
+            for rank, idx in enumerate(order, start=1)
         ]
