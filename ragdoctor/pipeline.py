@@ -35,14 +35,17 @@ from ragdoctor.core.schema import (
 )
 from ragdoctor.embedders.api_embed import ApiEmbedder
 from ragdoctor.embedders.colqwen import ColQwenEmbedder, VLMPageEmbedder
+from ragdoctor.embedders.hybrid_multimodal import HybridMultimodalEmbedder
 from ragdoctor.embedders.local_embed import LocalNGramEmbedder
 from ragdoctor.eval.cost import calibrate_embed_tokens, effective_embed_tokens
 from ragdoctor.generators.deepseek import PROMPT_VERSION, DeepSeekGenerator
+from ragdoctor.generators.smart_router import SmartRouterGenerator
 from ragdoctor.generators.vlm import VLMGenerator
 from ragdoctor.parsers.mineru import MinerUParser
 from ragdoctor.parsers.page_image import PageImageParser
 from ragdoctor.parsers.pymupdf import PyMuPDFParser
 from ragdoctor.parsers.pymupdf_struct import PyMuPDFStructParser
+from ragdoctor.parsers.smart_hybrid import SmartHybridChunker, SmartPageRouterParser
 from ragdoctor.rerankers.api_rerank import ApiReranker
 from ragdoctor.rerankers.llm_rerank import LLMReranker
 from ragdoctor.retrievers.bm25 import BM25Retriever
@@ -89,17 +92,20 @@ PARSERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "pymupdf_struct": lambda params: PyMuPDFStructParser(**params),
     "mineru": lambda params: MinerUParser(**params),
     "page_image": lambda params: PageImageParser(**params),
+    "smart_hybrid": lambda params: SmartPageRouterParser(**params),
 }
 CHUNKERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "fixed_window": _build_chunker,
     "by_heading": _build_heading_chunker,
     "by_page": lambda params: ByPageChunker(**params),
+    "smart_hybrid": lambda params: SmartHybridChunker(**params),
 }
 EMBEDDERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "api_embed": lambda params: ApiEmbedder(**params),
     "local_ngram": lambda params: LocalNGramEmbedder(**params),
     "colqwen": lambda params: ColQwenEmbedder(**params),
     "vlm_page_embed": lambda params: VLMPageEmbedder(**params),
+    "hybrid_multimodal": lambda params: HybridMultimodalEmbedder(**params),
 }
 RETRIEVERS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "dense": lambda params: DenseRetriever(**params),
@@ -114,6 +120,7 @@ RERANKERS: dict[str, Callable[[dict[str, Any]], Any]] = {
 GENERATORS: dict[str, Callable[[dict[str, Any]], Any]] = {
     "deepseek": lambda params: DeepSeekGenerator(**params),
     "vlm": lambda params: VLMGenerator(**params),
+    "smart_router": lambda params: SmartRouterGenerator(**params),
 }
 
 

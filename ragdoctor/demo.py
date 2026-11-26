@@ -48,6 +48,7 @@ from ragdoctor.eval.runner import run_suite
 from ragdoctor.parsers.page_image import PageImageParser
 from ragdoctor.parsers.pymupdf import PyMuPDFParser
 from ragdoctor.parsers.pymupdf_struct import PyMuPDFStructParser
+from ragdoctor.parsers.smart_hybrid import SmartHybridChunker, SmartPageRouterParser
 from ragdoctor.pipeline import Pipeline
 from ragdoctor.retrievers.dense import DenseRetriever
 from ragdoctor.retrievers.hybrid_rrf import HybridRRFRetriever
@@ -275,6 +276,56 @@ class _VisualSidecarEmbedder:
                 requests=0,
             )
         }
+        return vectors, emb_u
+
+    async def embed_query(self, text: str) -> tuple[list[float], TokenUsage]:
+        return await self._inner.embed_query(text)
+
+
+class _SmartSidecarEmbedder:
+    """离线自适应混合嵌入器：有字文本/表格块直走文本向量，仅对无字扫描页按需触发 VLM 视觉摘要计费。"""
+
+    def __init__(self, sidecar: dict[str, dict[str, str]], docs_dir: Path, dim: int = 512) -> None:
+        self.sidecar = sidecar
+        self.docs_dir = docs_dir
+        self._inner = LocalNGramEmbedder(dim=dim, provider="siliconflow", model="Pro/BAAI/bge-m3")
+        self.model = "Pro/BAAI/bge-m3"
+        self.provider = "siliconflow"
+        self.extra_usage: dict[str, TokenUsage] = {}
+
+    async def embed_chunks(self, chunks: list[Chunk]) -> tuple[list[list[float]], TokenUsage]:
+        texts: list[str] = []
+        vlm_in_tokens = 0
+        vlm_out_tokens = 0
+        for c in chunks:
+            pno = c.pages[0]
+            route = str(c.meta.get("route") or "")
+            side_txt = self.sidecar.get(c.doc_id, {}).get(str(pno), "")
+            if side_txt and c.image_path:
+                c.meta["visual_caption"] = side_txt
+            if route == "scan_visual" or not c.text.strip():
+                vis_text = side_txt or str(c.meta.get("text_proxy") or "") or c.chunk_id
+                c.meta["visual_caption"] = vis_text
+                c.text = f"[视觉页摘要]\n{vis_text}"
+                texts.append(c.text)
+                vlm_in_tokens += 780
+                vlm_out_tokens += max(80, len(vis_text) // 2)
+            else:
+                texts.append(c.text)
+        vectors, emb_u = await self._inner.embed_texts(texts)
+        self.extra_usage = (
+            {
+                "vlm_index": TokenUsage(
+                    model="Qwen/Qwen3-VL-32B-Instruct",
+                    provider="siliconflow",
+                    prompt_tokens=vlm_in_tokens,
+                    completion_tokens=vlm_out_tokens,
+                    requests=0,
+                )
+            }
+            if vlm_in_tokens > 0
+            else {}
+        )
         return vectors, emb_u
 
     async def embed_query(self, text: str) -> tuple[list[float], TokenUsage]:
@@ -539,7 +590,40 @@ def build_offline_demo_pipelines(
         retriever=MaxSimRetriever(top_k=4),
         generator=_GroundedDemoGenerator(visual=True, model="Qwen/Qwen3-VL-32B-Instruct"),
     )
-    return {"baseline": p1, "strong": p2, "visual": p3}
+
+    class _SmartOfflineGenerator:
+        """离线自适应路由生成器：命中块无图像时走轻量文本模型计费，含扫描/公式图时升级走 VLM 计费。"""
+
+        prompt_version = "smart-router-v1"
+
+        def __init__(self) -> None:
+            self._txt = _GroundedDemoGenerator(visual=False, model="deepseek-ai/DeepSeek-V4-Flash")
+            self._vis = _GroundedDemoGenerator(visual=True, model="Qwen/Qwen3-VL-32B-Instruct")
+
+        async def generate(self, question: str, contexts: list[Chunk]) -> tuple[str, TokenUsage]:
+            if any(bool(c.image_path) for c in contexts[:4]):
+                return await self._vis.generate(question, contexts)
+            return await self._txt.generate(question, contexts)
+
+    p4 = Pipeline(
+        config=PipelineConfig(
+            name="smart",
+            description="P4 生产处方路由：按页自动分流结构化表格与无字扫描/公式视觉页 + 动态生成路由",
+            parser=ComponentConfig(name="smart_hybrid", params={"dpi": 120}),
+            chunker=ComponentConfig(name="smart_hybrid", params={"max_tokens": 512}),
+            embedder=ComponentConfig(name="hybrid_multimodal", params={"embed_model": "Pro/BAAI/bge-m3", "provider": "siliconflow"}),
+            retriever=ComponentConfig(name="hybrid_rrf", params={"top_k": 8}),
+            reranker=ComponentConfig(name="api_rerank", params={"top_n": 4}),
+            generator=ComponentConfig(name="smart_router", params={"model": "deepseek-ai/DeepSeek-V4-Flash|Qwen/Qwen3-VL-32B-Instruct", "provider": "siliconflow"}),
+        ),
+        parser=SmartPageRouterParser(dpi=120, cache_dir=img_cache),
+        chunker=SmartHybridChunker(tok, max_tokens=512, min_tokens=24),
+        embedder=_SmartSidecarEmbedder(sidecar, docs_dir),
+        retriever=HybridRRFRetriever(top_k=8, fetch_multiplier=3),
+        reranker=_LexicalOverlapReranker(top_n=4),
+        generator=_SmartOfflineGenerator(),
+    )
+    return {"baseline": p1, "strong": p2, "visual": p3, "smart": p4}
 
 
 async def run_offline_showcase(
@@ -548,7 +632,7 @@ async def run_offline_showcase(
     qa_path: Path | None = None,
     out_dir: Path = Path("runs/demo"),
 ) -> Path:
-    """零 API Key 离线跑通 P1/P2/P3 三管线全流程评测并落盘标准归档。"""
+    """零 API Key 离线跑通 P1/P2/P3/P4 四管线全流程评测并落盘标准归档。"""
     if docs_dir is None or qa_path is None:
         ds = _ensure_cdocrag_mini()
         docs_dir = ds
@@ -559,7 +643,7 @@ async def run_offline_showcase(
     prices = load_prices()
     judge = _DeterministicRubricJudge()
     await run_suite(
-        [pipes_map["baseline"], pipes_map["strong"], pipes_map["visual"]],
+        [pipes_map["baseline"], pipes_map["strong"], pipes_map["visual"], pipes_map["smart"]],
         queries,
         docs_dir,
         out_dir,

@@ -565,11 +565,11 @@ def doctor(
 def demo(
     out: Annotated[Path, typer.Option(help="演示评测归档目录")] = Path("runs/demo"),
     html: Annotated[Path, typer.Option(help="交互式单文件 HTML 体检报告输出路径")] = Path("runs/demo_report.html"),
-    live: Annotated[bool, typer.Option("--live", help="使用 .env 中的真实云端 API 跑 baseline,strong,visual")] = False,
-    pipelines: Annotated[str, typer.Option(help="--live 模式下的管线列表")] = "baseline,strong,visual",
+    live: Annotated[bool, typer.Option("--live", help="使用 .env 中的真实云端 API 跑 baseline,strong,visual,smart")] = False,
+    pipelines: Annotated[str, typer.Option(help="--live 模式下的管线列表")] = "baseline,strong,visual,smart",
     open_browser: Annotated[bool, typer.Option("--open", help="生成后自动用系统浏览器打开 HTML 报告")] = False,
 ) -> None:
-    """一键跑通 P1/P2/P3 四域评测演示（默认零 API Key 离线即跑，生成完整终端与交互式 HTML 报告）。"""
+    """一键跑通 P1/P2/P3/P4 四域评测演示（默认零 API Key 离线即跑，生成完整终端与交互式 HTML 报告）。"""
     import webbrowser
 
     from ragdoctor.core.api import ApiError
@@ -588,7 +588,7 @@ def demo(
                 force=True,
             )
         else:
-            typer.echo("正在 CDocRAG-mini（8 份复杂中文 PDF · 40 道四域题）上运行 P1 / P2 / P3 三管线离线真实解析与检索评测...")
+            typer.echo("正在 CDocRAG-mini（8 份复杂中文 PDF · 40 道四域题）上运行 P1/P2/P3/P4 四管线离线真实解析与检索评测...")
             asyncio.run(run_offline_showcase(out_dir=out))
         render_report(out)
         content = render_html(out)
@@ -602,12 +602,101 @@ def demo(
 
 
 @app.command()
+def studio(
+    host: Annotated[str, typer.Option(help="监听地址")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(help="监听端口（0 为自动分配空闲端口）")] = 7860,
+    open_browser: Annotated[bool, typer.Option("--open/--no-open", help="启动后自动在系统浏览器打开工作台")] = True,
+) -> None:
+    """启动本地交互式 Web Studio 产品工作台与生产级 /api/v1/ask 微服务。"""
+    from ragdoctor.studio import run_studio
+
+    try:
+        run_studio(host=host, port=port, open_browser=open_browser)
+    except (*_ERROR_TYPES,) as e:
+        _fail(e)
+
+
+@app.command()
+def tco(
+    run_dir: Annotated[Path | None, typer.Argument(help="可选实验目录（如 runs/demo，缺省使用内置四域基准参考值）")] = None,
+    corpus_pages: Annotated[int, typer.Option("--pages", help="企业存量 PDF 总页数")] = 10_000,
+    monthly_new_pages: Annotated[int, typer.Option("--monthly-pages", help="每月新增入库页数")] = 2_000,
+    daily_queries: Annotated[int, typer.Option("--daily-queries", help="日均业务提问次数")] = 500,
+    quality_floor: Annotated[float, typer.Option("--quality-floor", help="最低可接受加权正确率（0~1）")] = 0.80,
+    export_yaml: Annotated[Path | None, typer.Option("--export-yaml", help="将推荐最优管线的生产配置导出到指定 YAML 路径")] = None,
+) -> None:
+    """企业生产投产 TCO 预算测算与最优落地管线处方生成（支持一键导出生产 YAML）。"""
+    from rich import box
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.table import Table
+
+    from ragdoctor.core.config import load_pipeline
+    from ragdoctor.eval.tco import recommend_deployment
+
+    try:
+        rec = recommend_deployment(
+            run_dir,
+            corpus_pages=corpus_pages,
+            monthly_new_pages=monthly_new_pages,
+            daily_queries=daily_queries,
+            quality_floor=quality_floor,
+        )
+        console = Console()
+        table = Table(
+            title=f"RAGDoctor 企业生产投产 TCO 预算对比（存量 {corpus_pages:,} 页 · 月增 {monthly_new_pages:,} 页 · 日均 {daily_queries:,} 问）",
+            box=box.SIMPLE_HEAVY,
+            pad_edge=False,
+        )
+        table.add_column("管线", no_wrap=True)
+        table.add_column("加权预期正确率", justify="right", no_wrap=True)
+        table.add_column("质量达标", justify="center", no_wrap=True)
+        table.add_column("首月建库(¥)", justify="right", no_wrap=True)
+        table.add_column("月度问答(¥)", justify="right", no_wrap=True)
+        table.add_column("首年总TCO(¥)", justify="right", no_wrap=True)
+
+        winner = rec["recommended_pipeline"]
+        for name in rec["ranking"]:
+            p = rec["pipelines"][name]
+            is_win = name == winner
+            tag = f"[bold green]★ {name}[/bold green]" if is_win else name
+            ok_badge = "[green]✔ 达标[/green]" if p["meets_quality_floor"] else "[yellow]✘ 未达标[/yellow]"
+            table.add_row(
+                tag,
+                f"{p['weighted_accuracy']*100:.1f}%",
+                ok_badge,
+                f"¥{p['initial_index_rmb']:,.2f}",
+                f"¥{p['monthly_query_rmb']:,.2f}",
+                f"[bold]¥{p['annual_tco_rmb']:,.2f}[/bold]" if is_win else f"¥{p['annual_tco_rmb']:,.2f}",
+            )
+        console.print(table)
+        console.print(
+            Panel(
+                f"[bold green]处方结论[/bold green]：{rec['reason']}\n"
+                f"[bold]快速接入[/bold]：[cyan]{rec['recommended_command']}[/cyan]\n"
+                f"[bold]启动服务[/bold]：[cyan]uv run ragdoctor studio[/cyan]（提供可视化工作台与 POST /api/v1/ask 生产接口）",
+                border_style="green",
+            )
+        )
+        if export_yaml is not None:
+            cfg = load_pipeline(winner)
+            export_yaml.parent.mkdir(parents=True, exist_ok=True)
+            export_yaml.write_text(
+                yaml.safe_dump(cfg.model_dump(mode="json"), allow_unicode=True, sort_keys=False),
+                encoding="utf-8",
+            )
+            typer.secho(f"✔ 已导出推荐管线 '{winner}' 的生产配置至：{export_yaml}", fg=typer.colors.GREEN)
+    except (*_ERROR_TYPES,) as e:
+        _fail(e)
+
+
+@app.command()
 def chat(
     docs: Annotated[Path, typer.Option(help="PDF 文档目录（默认用 CDocRAG-mini 四域数据集）")] = Path("datasets/cdocrag-mini"),
-    pipeline: Annotated[str, typer.Option(help="初始管线名或 YAML 路径")] = "strong",
-    offline: Annotated[bool, typer.Option("--offline", help="零 API Key 离线体验模式（支持 /switch 热切 baseline/strong/visual）")] = False,
+    pipeline: Annotated[str, typer.Option(help="初始管线名或 YAML 路径")] = "smart",
+    offline: Annotated[bool, typer.Option("--offline", help="零 API Key 离线体验模式（支持 /switch 热切 baseline/strong/visual/smart）")] = False,
 ) -> None:
-    """交互式连续问答台（REPL）：索引一次连续追问，支持 /switch 热切换三条管线横向比对。"""
+    """交互式连续问答台（REPL）：索引一次连续追问，支持 /switch 热切换四条管线横向比对。"""
     from ragdoctor.core.api import ApiError
     from ragdoctor.demo import _ensure_cdocrag_mini, run_interactive_chat
 
@@ -621,7 +710,7 @@ def chat(
 
 @app.command()
 def quickstart() -> None:
-    """新手交互式引导向导：免记命令参数，按数字键一步直达演示看板、交互问答或环境自检。"""
+    """新手交互式引导向导：免记命令参数，按数字键一步直达 Web 工作台、演示看板、问答台或 TCO 测算。"""
     from rich.console import Console
     from rich.panel import Panel
     from rich.prompt import Prompt
@@ -629,28 +718,31 @@ def quickstart() -> None:
     console = Console()
     console.print(
         Panel(
-            "[bold cyan]RAGDoctor · 中文复杂文档 RAG 评测与管线选型系统[/bold cyan]\n\n"
-            "  [bold]1[/bold] · 跑一遍四域三管线对比演示并打开交互式网页看板（零 API Key · 5 秒完成）\n"
-            "  [bold]2[/bold] · 进入交互式连续问答台 REPL（索引一次，支持 [cyan]/switch[/cyan] 实时切换 P1/P2/P3）\n"
+            "[bold cyan]RAGDoctor · 中文复杂文档 RAG 评测基准与产品级选型工作台[/bold cyan]\n\n"
+            "  [bold]1[/bold] · 跑一遍四域四管线对比演示并打开旗舰交互看板（零 API Key · 5 秒完成）\n"
+            "  [bold]2[/bold] · 进入终端连续问答台 REPL（索引一次，支持 [cyan]/switch[/cyan] 实时切换 P1~P4）\n"
             "  [bold]3[/bold] · 环境依赖与云端 API 密钥/账户余额实测体检（[cyan]doctor --ping[/cyan]）\n"
-            "  [bold]4[/bold] · 查看评测自定义 PDF 目录的四步标准命令模板",
+            "  [bold]4[/bold] · 查看评测自定义 PDF 目录的四步标准命令模板\n"
+            "  [bold]5[/bold] · 启动本地可视化 Web Studio 产品工作台与生产 API 服务（[cyan]studio[/cyan]）",
             title="快速上手向导 (quickstart)",
             border_style="cyan",
         )
     )
-    choice = Prompt.ask("请选择操作编号", choices=["1", "2", "3", "4"], default="1")
+    choice = Prompt.ask("请选择操作编号", choices=["1", "2", "3", "4", "5"], default="5")
     if choice == "1":
         demo(open_browser=True)
     elif choice == "2":
         chat(offline=True)
     elif choice == "3":
         doctor(ping=True)
+    elif choice == "5":
+        studio(open_browser=True)
     else:
         console.print(
             "\n[bold]自定义 PDF 选型四步法：[/bold]\n"
             "  1) 准备密钥：复制 [cyan].env.example[/cyan] 为 [cyan].env[/cyan]，填入 [cyan]SILICONFLOW_API_KEY[/cyan]\n"
             "  2) 合成测试集：[cyan]uv run ragdoctor genqa --docs ./my_pdfs --out my_qa.jsonl[/cyan]\n"
-            "  3) 多管线评测：[cyan]uv run ragdoctor run --docs ./my_pdfs --qa my_qa.jsonl --pipelines baseline,strong,visual --out runs/my_exp[/cyan]\n"
+            "  3) 多管线评测：[cyan]uv run ragdoctor run --docs ./my_pdfs --qa my_qa.jsonl --pipelines baseline,strong,visual,smart --out runs/my_exp[/cyan]\n"
             "  4) 导出看板：  [cyan]uv run ragdoctor report runs/my_exp --html runs/my_exp/report.html[/cyan]\n"
         )
 

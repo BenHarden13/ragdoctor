@@ -12,7 +12,7 @@
   <p>
     <a href="https://github.com/BenHarden13/ragdoctor/actions/workflows/ci.yml"><img src="https://github.com/BenHarden13/ragdoctor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+"></a>
-    <a href="tests/"><img src="https://img.shields.io/badge/Offline_Tests-619_Passed-15803d?logo=pytest&logoColor=white" alt="619 Offline Tests Passed"></a>
+    <a href="tests/"><img src="https://img.shields.io/badge/Offline_Tests-625_Passed-15803d?logo=pytest&logoColor=white" alt="625 Offline Tests Passed"></a>
     <a href="datasets/cdocrag-mini/README.md"><img src="https://img.shields.io/badge/Dataset-CDocRAG--mini_(CC--BY--4.0)-7c3aed" alt="CDocRAG-mini"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b" alt="License: MIT"></a>
     <a href="https://htmlpreview.github.io/?https://github.com/BenHarden13/ragdoctor/blob/main/runs/demo_report.html"><img src="https://img.shields.io/badge/Live_Demo-在线交互看板_↗-0f6ea8" alt="Live Demo Report"></a>
@@ -36,7 +36,7 @@
 - [为什么需要 RAGDoctor？](#-为什么需要-ragdoctor)
 - [30 秒零门槛上手（免 API Key / 免 GPU）](#-30-秒零门槛上手免-api-key--免-gpu)
 - [CDocRAG-mini 四域微基准实测榜单](#-cdocrag-mini-四域微基准实测榜单)
-- [系统架构与三条内置管线](#-系统架构与三条内置管线)
+- [系统架构与四条内置管线](#-系统架构与四条内置管线)
 - [用你自己的 PDF 跑真实选型](#-用你自己的-pdf-跑真实选型)
 - [核心方法论与工程纪律](#-核心方法论与工程纪律)
 - [仓库结构与开源协议](#-仓库结构与开源协议)
@@ -45,32 +45,40 @@
 
 ## 🎬 效果实拍：一眼看懂 RAGDoctor
 
-### 1. 终端一键诊断与多管线实时热切换问答
+### 1. 本地可视化产品工作台与生产级 API（`ragdoctor studio`）
 
-克隆仓库后无需配置任何密钥，一条 `uv run ragdoctor demo` 即可在 8 份中文复杂 PDF（39 页 / 40 题）上真实跑完解析、切块、检索与配对置换检验，或进入 `chat --offline` 实时 `/switch` 对比同一题在三条管线下的差异：
+一行 `uv run ragdoctor studio` 即刻在浏览器打开零外部 CDN 依赖的 **RAGDoctor Studio**——支持拖拽上传自有 PDF、一键勾选 `P1~P4` 四条管线同台竞技、实时渲染 **PDF 物理原页缩略图与放大灯箱核验**、企业 TCO 投产精算，并同时挂载标准 `POST /api/v1/ask` 生产问答微服务：
 
 <p align="center">
-  <img src="docs/assets/terminal-demo.svg" width="99%" alt="RAGDoctor CLI 动态评测与热切换问答演示">
+  <img src="docs/assets/studio-arena.png" width="99%" alt="RAGDoctor Studio 本地可视化产品工作台与多管线实时竞技场">
 </p>
 
-### 2. 真实复杂中文 PDF 语料痛点与管线成败对比
+### 2. 旗舰级单文件诊断看板（五维能力雷达 / 帕累托甜点区 / 企业 TCO 滑块 / Badcase 诊断台）
 
-不同于只测纯文本段落的通用评测集，配套微基准 [`datasets/cdocrag-mini/`](datasets/cdocrag-mini/README.md) 直接覆盖企业知识库最易翻车的四类真实物理页面（下图为仓库内 PDF 原页实拍）：
+每次评测自动产出支持**深浅色无缝切换**的单文件交互式看板（👉 **[点击直接在线体验 `runs/demo_report.html` ↗](https://htmlpreview.github.io/?https://github.com/BenHarden13/ragdoctor/blob/main/runs/demo_report.html)**），不仅完成「病因归因」，还直接开出最优落地处方与首月预算测算：
+
+<p align="center">
+  <img src="docs/assets/report-dashboard.png" width="99%" alt="RAGDoctor 旗舰交互式诊断看板与五维能力雷达图">
+</p>
+
+<p align="center">
+  <img src="docs/assets/report-tco-pareto.png" width="99%" alt="失败三分解处方签、帕累托前沿甜点区与企业 TCO 预算测算器">
+</p>
+
+<p align="center">
+  <img src="docs/assets/report-badcase.png" width="99%" alt="四管线按题横向对比与页码引用胶囊高亮诊断台">
+</p>
+
+### 3. 真实复杂中文 PDF 物理页实拍与终端热切换演示
+
+配套微基准 [`datasets/cdocrag-mini/`](datasets/cdocrag-mini/README.md) 覆盖企业知识库最易翻车的四类真实物理页面，配合 CLI 一键跑分与 `/switch` 热切换问答：
 
 <p align="center">
   <img src="docs/assets/corpus-challenges.png" width="99%" alt="CDocRAG-mini 复杂中文 PDF 物理页实拍与管线对比">
 </p>
 
-### 3. 零 CDN 单文件交互式体检报告（含分域矩阵 / 失败三分解 / 逐题诊断台）
-
-每次评测均自动产出可离线双击打开的单文件报告（👉 **[点击直接在线交互体验 `runs/demo_report.html` ↗](https://htmlpreview.github.io/?https://github.com/BenHarden13/ragdoctor/blob/main/runs/demo_report.html)**），从宏观统计显著性一路下钻到单题 Badcase 归因：
-
 <p align="center">
-  <img src="docs/assets/report-dashboard.png" width="99%" alt="RAGDoctor 交互式 HTML 体检报告总览截图">
-</p>
-
-<p align="center">
-  <img src="docs/assets/report-badcase.png" width="99%" alt="RAGDoctor 按题多管线横向对比与失败归因诊断台截图">
+  <img src="docs/assets/terminal-demo.svg" width="99%" alt="RAGDoctor CLI 动态评测与热切换问答演示">
 </p>
 
 ---
@@ -112,16 +120,20 @@ cd ragdoctor
 uv sync
 ```
 
-### 三种即刻体验方式
+### 四种即刻体验方式
 
 ```bash
-# 方式 1（最推荐）：跑通 CDocRAG-mini 四域 40 题三管线基准，并自动在浏览器打开交互式体检报告
+# 方式 1（产品级交互工作台 · 最推荐）：启动本地可视化 Web Studio（含多管线竞技场、拖拽传 PDF、原页灯箱与 API 服务）
+uv run ragdoctor studio
+
+# 方式 2：5 秒跑通 CDocRAG-mini 四域 40 题四管线基准，并自动打开旗舰版单文件体检看板
 uv run ragdoctor demo --open
 
-# 方式 2：进入多管线连续问答台，随时输入 /switch baseline|strong|visual 热切换管线对比同一题
-uv run ragdoctor chat --offline
+# 方式 3：企业投产 TCO 预算测算与最优管线配置一键导出（支持自定义页数与日问量）
+uv run ragdoctor tco --pages 50000 --daily-queries 1000 --export-yaml prod_smart.yaml
 
-# 方式 3：打开新手数字菜单向导（免记任何命令行参数，含环境与 API 余额体检）
+# 方式 4：进入终端连续问答台或新手数字向导
+uv run ragdoctor chat --offline
 uv run ragdoctor quickstart
 ```
 
@@ -160,22 +172,23 @@ nDCG@10 ★
 
 配套数据集 [`datasets/cdocrag-mini/`](datasets/cdocrag-mini/README.md) 含 **8 份多页中文复杂 PDF（39 页）+ 40 道人工校验页级出处题**，四个文档分域各 10 题（均满足 `MIN_BUCKET_N = 10` 显著性检验门槛）。表中格式为 `nDCG@10 / 正确率`，`▲` 表示经桶内 Holm 多重比较校正后相对 `baseline` 统计显著领先（`p < 0.05`）：
 
-| 参评管线 | 纯文本 (`n=10`) | 多栏表格 (`n=10`) | 盖章扫描件 (`n=10`) | 数学公式 (`n=10`) | 总体正确率 (`n=40`) | 解析丢失 `parse_loss` | 单问成本 (`list`) |
+| 参评管线 | 纯文本 (`n=10`) | 多栏表格 (`n=10`) | 盖章扫描件 (`n=10`) | 数学公式 (`n=10`) | 总体正确率 (`n=40`) | 出处引用 F1 | 单问成本 (`list`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`baseline` (P1)** | 80 / **95%** | 59 / 0% | 0 / 0% | 66 / 60% | 39% | 25% | ¥0.0034 |
-| **`strong` (P2)** | 100 / **95%** | **100 ▲** / **100%** | 0 / 0% | **100 ▲** / 60% | 64% | 25% | **¥0.0019** |
-| **`visual` (P3)** | 100 / **95%** | **100 ▲** / **100%** | **100 ▲** / **80%** | **100 ▲** / **100%** | **94%** | **0%** | ¥0.0060 |
+| **`baseline` (P1)** | 80 / **95%** | 59 / 0% | 0 / 0% | 66 / 60% | 39% | 18% | ¥0.0034 |
+| **`strong` (P2)** | 100 / **95%** | **100 ▲** / **100%** | 0 / 0% | **100 ▲** / 60% | 64% | 75% | **¥0.0019** |
+| **`visual` (P3)** | 100 / **95%** | **100 ▲** / **100%** | **100 ▲** / **80%** | **100 ▲** / **100%** | **94%** | **100%** | ¥0.0060 |
+| **`smart` (P4 · 推荐处方)** | 100 / **95%** | **100 ▲** / **100%** | **100 ▲** / **80%** | **100 ▲** / **100%** | **94%** | **100%** | **¥0.0032** |
 
-### 生产选型四条落地结论
+### 从「诊断病因」到「开药落地」的四条生产结论
 
-1. **纯文本规章制度**：三条管线正确率同为 `95%` 且无统计显著差异，直接采用最简单的 **P1 `baseline`** 即可，无需过度工程化。
-2. **多栏财报与采购台账**：P1 流式抽文本将产品名与金额拆散到相隔十余行导致全军覆没；**P2 `strong`** 还原 `列 | 值` 同行结构并经 Rerank Top-5 精炼上下文，正确率拉满至 **`100%`**，且因送入生成器的 Token 更少，**单问标准成本反而比 P1 低 44%**（帕累托严格占优）。
-3. **无文本层盖章扫描件**：纯文本与结构化文本管线在光栅扫描页上 `parse_loss = 100%`，继续调优 Embedding 或 Rerank 完全徒劳，唯有切入 **P3 `visual`** 整页视觉索引可解。
-4. **含光栅公式框的技术文档**：P2 凭借精确符号检索将召回拉满（`nDCG@10 = 100`），而遇到无 Unicode 文本层的公式框图片时，**P3 `visual`** 进一步将端到端正确率推至 **`100%`**。
+1. **纯文本规章制度**：四条管线正确率同为 `95%`，但 `baseline` 的 512 Token 滑窗跨页导致页码引用漂移（出处引用 F1 仅 `50%`），按标题切块的 `strong` / `smart` 引用准确率达 **`100%`**。
+2. **多栏财报与采购台账**：P1 流式抽文本将产品名与金额拆散导致 `0%`；**P2 `strong`** 还原 `列 | 值` 同行结构并经 Rerank 浓缩上下文，正确率 **`100%`** 且单问成本低至 **`¥0.0019`**（纯电子报表库首选）。
+3. **无文本层盖章扫描件与光栅公式**：纯文本与结构化管线在无字扫描页上 `parse_loss = 100%`；全量视觉管线 **P3 `visual`** 虽能取得 `94%` 总体正确率，但把所有普通文本页也送去跑 VLM，建库成本高达 `¥1.84/千页`。
+4. **混合企业文档库的终极落地方案（P4 `smart` 自适应路由）**：逐页检测字符密度与嵌入图像信号，电子文本/表格页走零 GPU 结构化快路，**仅对扫描页与光栅公式页按需触发视觉渲染与 VLM 作答**——在保持 **`94%` 总体正确率、`100%` 引用 F1、`0%` 解析丢失**的同时，**建库成本直降 74%，单问成本比全量视觉省 47%（甚至比 `baseline` 还便宜）**。
 
 ---
 
-## 🧩 系统架构与三条内置管线
+## 🧩 系统架构与四条内置管线
 
 <p align="center">
   <img src="docs/assets/architecture.svg" width="99%" alt="RAGDoctor 端到端评测架构图">
@@ -185,9 +198,10 @@ nDCG@10 ★
 
 | 内置管线 | 解析器 `Parser` | 切块器 `Chunker` | 检索与重排 `Retriever + Reranker` | 生成器 `Generator` | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **P1 `baseline`** | `pymupdf` 纯文本流 | `fixed_window` (`512` Token) | `bge-m3` 稠密向量 (`faiss`) | `DeepSeek-V4-Flash` | 低成本基线，检验纯文本下限 |
-| **P2 `strong`** | `mineru`（未安装时自动回退内置免 GPU 几何表格 `pymupdf_struct`） | `by_heading` 章节切块（超长续块自动重复节标题锚点） | `bge-m3` + 中文 `jieba / bigram BM25` (`hybrid_rrf`) + `bge-reranker-v2-m3` | `DeepSeek-V4-Flash` | 多栏跨列财报、设备型号编码、合同条款 |
-| **P3 `visual`** | `page_image` (`150 dpi` PNG 缓存) | `by_page` 单页图像单元 | 云端视觉页索引 `vlm_page_embed` 或本地 GPU `ColQwen2.5` (`maxsim`) | `Qwen3-VL-32B-Instruct` 看原图作答 | 无文本层红头盖章扫描件、复杂光栅公式 |
+| **P1 `baseline`** | `pymupdf` 纯文本流 | `fixed_window` (`512` Token) | `bge-m3` 稠密向量 (`faiss`) | `DeepSeek-V4-Flash` | 低成本对照组，检验纯文本下限 |
+| **P2 `strong`** | `mineru`（未安装时自动回退免 GPU 几何表格 `pymupdf_struct`） | `by_heading` 章节切块（续块重复标题锚点） | `bge-m3` + 中文 `jieba / bigram BM25` (`hybrid_rrf`) + `bge-reranker-v2-m3` | `DeepSeek-V4-Flash` | 纯电子版多栏跨列财报、合同条款 |
+| **P3 `visual`** | `page_image` (`150 dpi` PNG 缓存) | `by_page` 单页图像单元 | 云端视觉页索引 `vlm_page_embed` 或本地 GPU `ColQwen2.5` (`maxsim`) | `Qwen3-VL-32B-Instruct` 看原图作答 | 纯扫描档案室历史卷宗、复杂公式集 |
+| **P4 `smart` ★** | `smart_hybrid`（按页字符密度与光栅图尺寸自动分流） | `smart_hybrid`（文本章节块 + 扫描单页块） | `hybrid_multimodal`（仅扫描页按需 VLM 转写）+ `hybrid_rrf` + Rerank | `smart_router`（无图走 Flash，含图自动升级 VLM） | **真实企业混合文档库生产主力（兼顾高效果与低 TCO）** |
 
 > [!NOTE]
 > **跨家族独立裁判铁律（SPEC J12）**：默认裁判模型配置为智谱系 `zai-org/GLM-5.3`（[`ragdoctor/configs/judge.yaml`](ragdoctor/configs/judge.yaml)），与 P1/P2 的 DeepSeek 系及 P3 的 Qwen-VL 系**严格跨厂商、跨模型家族**，从根源上避免同族模型以相同方式读串同一张跨页表格而系统性虚高得分。CLI 在开跑前强制做机器校验，同名直接拒跑、同家族显式告警。
@@ -270,6 +284,8 @@ uv run ragdoctor ask "2024 年公司研发费用同比增长多少？" --docs ex
 
 | 子命令 | 核心用途 | 示例命令 |
 | :--- | :--- | :--- |
+| `studio` | **启动本地交互式 Web Studio 工作台与 `/api/v1/ask` 生产服务** | `uv run ragdoctor studio` |
+| `tco` | **企业生产投产 TCO 预算精算与最优管线 YAML 导出** | `uv run ragdoctor tco --pages 50000 --export-yaml prod.yaml` |
 | `quickstart` | 交互式数字菜单向导（免记参数） | `uv run ragdoctor quickstart` |
 | `demo` | 零 Key 跑通 `CDocRAG-mini` 四域 40 题三管线演示 | `uv run ragdoctor demo --open` |
 | `doctor` | 环境依赖、缓存资产与 API 连通性诊断 | `uv run ragdoctor doctor --ping` |
@@ -303,7 +319,7 @@ docker run --rm -v "${PWD}/runs:/app/runs" ragdoctor:1.0 demo
 3. **防幻觉与防锚定的中文 Judge + 零成本引用与拒答校准**：输出空间收敛为四档枚举（`CORRECT / PARTIAL / INCORRECT / ABSTAIN`），JSON 字段顺序强制 `reason → missing_points → label`；内置六条中文数值硬规则、不可回答题（Negative Rejection）零成本拒答校准，以及 ALCE 风格**出处页码引用准确率（`Citation Precision / Recall / F1` + 幽灵页码检测）**。
 4. **诚实可复算的生产成本账本**：价格表键强制带平台前缀 `provider:model`；本地磁盘缓存命中时自动回填冷启动 Token 用量，确保 `list` 标准成本始终反映「真实上生产的单问与千页单价」，缺失定价显式报 `?` 绝不静默计 0 元。
 5. **全链路内容哈希缓存与高性能工程实现**：缓存覆盖 PDF 结构化解析结果（`ParsedDocCache`）、Embedding 与 LLM/Judge 响应；并发问答共享 HTTP Keep-Alive 连接池，后期交互 `MaxSim` 采用 3D 连续张量单次 BLAS 矩阵检索，配对置换与 Bootstrap 置信区间全向量化计算。
-6. **619 项全离线确定性测试**：基于 `httpx.MockTransport` 网络桩与 Prompt 冻结哈希契约测试，无需联网即可验证全部评测数学、续跑去重、`rejudge / compare` 与异常隔离逻辑：
+6. **625 项全离线确定性测试**：基于 `httpx.MockTransport` 网络桩与 Prompt 冻结哈希契约测试，无需联网即可验证全部评测数学、续跑去重、`smart` 自适应路由、`studio` 微服务与异常隔离逻辑：
 
 ```bash
 uv run pytest -q
@@ -316,7 +332,8 @@ uv run pytest -q
 ```text
 ragdoctor/
 ├── ragdoctor/
-│   ├── cli.py               # Typer CLI（quickstart / demo / chat / doctor / ask / genqa / run / report / rejudge / compare / recost / agree）
+│   ├── cli.py               # Typer CLI（studio / tco / quickstart / demo / chat / doctor / ask / genqa / run / report / rejudge / compare / recost / agree）
+│   ├── studio.py            # 零外部依赖本地 Web 产品工作台 SPA + 实时 PDF 原页渲染 + POST /api/v1/ask 生产微服务
 │   ├── pipeline.py          # 可插拔组件注册表、解析结果缓存与跨模态索引/问答编排
 │   ├── core/                # 1-Based 页对齐 Schema、YAML 配置校验、内容哈希 DiskCache、安全环境变量加载
 │   ├── configs/             # baseline / strong / visual 管线预设、跨家族 judge 配置、阶梯价格表
@@ -332,7 +349,7 @@ ragdoctor/
 ├── datasets/cdocrag-mini/   # 8 份多页中文复杂 PDF（39 页）+ 40 道四域标注 QA + 可复现生成脚本
 ├── examples/                # 5 份轻量示例 PDF + 单 Chat Key 混合检索自定义 YAML 示例
 ├── docs/                    # 方法论详解 GUIDE.md、M2 设计决策文档与实测展示资产
-├── tests/                   # 619 项全离线单元与端到端契约测试
+├── tests/                   # 625 项全离线单元与端到端契约测试
 └── Dockerfile               # 开箱即跑容器镜像构建文件
 ```
 

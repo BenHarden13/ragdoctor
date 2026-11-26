@@ -12,7 +12,7 @@
   <p>
     <a href="https://github.com/BenHarden13/ragdoctor/actions/workflows/ci.yml"><img src="https://github.com/BenHarden13/ragdoctor/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+"></a>
-    <a href="tests/"><img src="https://img.shields.io/badge/Offline_Tests-619_Passed-15803d?logo=pytest&logoColor=white" alt="619 Offline Tests Passed"></a>
+    <a href="tests/"><img src="https://img.shields.io/badge/Offline_Tests-625_Passed-15803d?logo=pytest&logoColor=white" alt="625 Offline Tests Passed"></a>
     <a href="datasets/cdocrag-mini/README.md"><img src="https://img.shields.io/badge/Dataset-CDocRAG--mini_(CC--BY--4.0)-7c3aed" alt="CDocRAG-mini"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b" alt="License: MIT"></a>
     <a href="https://htmlpreview.github.io/?https://github.com/BenHarden13/ragdoctor/blob/main/runs/demo_report.html"><img src="https://img.shields.io/badge/Live_Demo-Interactive_Report_↗-0f6ea8" alt="Live Demo Report"></a>
@@ -45,15 +45,23 @@
 
 ## 🎬 Visual Tour: RAGDoctor in Action
 
-### 1. One-Command Benchmark & Live Multi-Pipeline REPL
+### 1. Local Interactive Web Studio & Production REST Microservice (`ragdoctor studio`)
 
-Clone and run `uv run ragdoctor demo` with **zero API keys** to execute real PDF parsing, chunking, hybrid/visual retrieval, and Holm-adjusted permutation tests across 8 complex Chinese PDFs (39 pages, 40 QAs), or hot-swap pipelines interactively via `ragdoctor chat --offline`:
+Launch **RAGDoctor Studio** (`uv run ragdoctor studio`) for a zero-CDN local AI Workbench featuring drag-and-drop PDF uploads, a 4-pipeline live side-by-side Arena, real PDF page Lightbox inspection, an enterprise TCO calculator, and a production `POST /api/v1/ask` microservice:
+
+<p align="center">
+  <img src="docs/assets/studio-arena.png" width="99%" alt="RAGDoctor Studio Web Workbench and Live Pipeline Arena">
+</p>
+
+### 2. One-Command CLI Benchmark & Live Multi-Pipeline REPL
+
+Run `uv run ragdoctor demo` with **zero API keys** to execute real PDF parsing, chunking, hybrid/visual retrieval, and Holm-adjusted permutation tests across 8 complex Chinese PDFs (39 pages, 40 QAs), or hot-swap pipelines interactively via `ragdoctor chat --offline`:
 
 <p align="center">
   <img src="docs/assets/terminal-demo.svg" width="99%" alt="RAGDoctor Animated Terminal Demo">
 </p>
 
-### 2. Real Complex PDF Failure Modes Covered Out of the Box
+### 3. Real Complex PDF Failure Modes Covered Out of the Box
 
 Unlike plain-text QA benchmarks, [`datasets/cdocrag-mini/`](datasets/cdocrag-mini/README.md) directly tests the physical PDF layouts that break production RAG systems (actual rendered pages from the repository shown below):
 
@@ -61,12 +69,16 @@ Unlike plain-text QA benchmarks, [`datasets/cdocrag-mini/`](datasets/cdocrag-min
   <img src="docs/assets/corpus-challenges.png" width="99%" alt="CDocRAG-mini Real Complex PDF Pages">
 </p>
 
-### 3. Zero-CDN Single-File Interactive Diagnostic Report
+### 4. Zero-CDN Single-File Interactive Diagnostic Report
 
 Every run produces a standalone HTML report (👉 **[Open Live Interactive Demo Report ↗](https://htmlpreview.github.io/?https://github.com/BenHarden13/ragdoctor/blob/main/runs/demo_report.html)**) combining macro statistical significance tables, 3-way failure attribution bars, cost-quality Pareto plots, and a side-by-side per-question Badcase Explorer:
 
 <p align="center">
   <img src="docs/assets/report-dashboard.png" width="99%" alt="RAGDoctor Interactive HTML Report Overview">
+</p>
+
+<p align="center">
+  <img src="docs/assets/report-tco-pareto.png" width="99%" alt="RAGDoctor Pareto Frontier and Enterprise TCO Calculator">
 </p>
 
 <p align="center">
@@ -105,14 +117,17 @@ uv sync
 Pick any of the three interactive entrypoints:
 
 ```bash
-# 1. Run the 40-QA 4-domain benchmark across P1/P2/P3 and open the HTML dashboard
+# 1. Launch the interactive Web Studio & /api/v1/ask microservice
+uv run ragdoctor studio
+
+# 2. Run the 40-QA 4-domain benchmark across P1/P2/P3/P4 and open the flagship HTML dashboard
 uv run ragdoctor demo --open
 
-# 2. Launch the interactive REPL and hot-swap pipelines (/switch baseline|strong|visual)
-uv run ragdoctor chat --offline
+# 3. Estimate enterprise production TCO and export the recommended production YAML
+uv run ragdoctor tco --pages 50000 --daily-queries 1000 --export-yaml prod_smart.yaml
 
-# 3. Launch the guided menu wizard (includes environment & API key balance check)
-uv run ragdoctor quickstart
+# 4. Launch the interactive CLI REPL (/switch baseline|strong|visual|smart)
+uv run ragdoctor chat --offline
 ```
 
 ---
@@ -121,11 +136,12 @@ uv run ragdoctor quickstart
 
 Measured on [`datasets/cdocrag-mini/`](datasets/cdocrag-mini/README.md) (**8 multi-page PDFs · 39 physical pages · 40 human-verified page-grounded QAs**, `n = 10` per domain). Cells show `nDCG@10 / Judge Accuracy`; `▲` denotes statistically significant improvement over `baseline` (`p < 0.05`, paired sign-flip randomization test with within-bucket Holm adjustment):
 
-| Pipeline | Plain Text (`n=10`) | Multi-Col Table (`n=10`) | Stamped Scan (`n=10`) | Math Formula (`n=10`) | Overall Acc (`n=40`) | `parse_loss` | Cost / Query (`list`) |
+| Pipeline | Plain Text (`n=10`) | Multi-Col Table (`n=10`) | Stamped Scan (`n=10`) | Math Formula (`n=10`) | Overall Acc (`n=40`) | Citation F1 | Cost / Query (`list`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`baseline` (P1)** | 80 / **95%** | 59 / 0% | 0 / 0% | 66 / 60% | 39% | 25% | ¥0.0034 |
-| **`strong` (P2)** | 100 / **95%** | **100 ▲** / **100%** | 0 / 0% | **100 ▲** / 60% | 64% | 25% | **¥0.0019** |
-| **`visual` (P3)** | 100 / **95%** | **100 ▲** / **100%** | **100 ▲** / **80%** | **100 ▲** / **100%** | **94%** | **0%** | ¥0.0060 |
+| **`baseline` (P1)** | 80 / **95%** | 59 / 0% | 0 / 0% | 66 / 60% | 39% | 18% | ¥0.0034 |
+| **`strong` (P2)** | 100 / **95%** | **100 ▲** / **100%** | 0 / 0% | **100 ▲** / 60% | 64% | 75% | **¥0.0019** |
+| **`visual` (P3)** | 100 / **95%** | **100 ▲** / **100%** | **100 ▲** / **80%** | **100 ▲** / **100%** | **94%** | **100%** | ¥0.0060 |
+| **`smart` (P4 · Recommended)** | 100 / **95%** | **100 ▲** / **100%** | **100 ▲** / **80%** | **100 ▲** / **100%** | **94%** | **100%** | **¥0.0032** |
 
 ### Actionable Production Selection Rules
 
@@ -149,6 +165,7 @@ Every pipeline is composed declaratively via YAML (`Pipeline = Parser → Chunke
 | **P1 `baseline`** | `pymupdf` stream text | `fixed_window` (`512` tokens) | `bge-m3` dense (`faiss`) | `DeepSeek-V4-Flash` | Fast, low-cost plain-text baseline |
 | **P2 `strong`** | `mineru` (auto-fallback to GPU-free `pymupdf_struct`) | `by_heading` (section-anchored continuations) | `bge-m3` + Chinese `jieba / bigram BM25` (`hybrid_rrf`) + `bge-reranker-v2-m3` | `DeepSeek-V4-Flash` | Multi-column tables, SKU codes, legal clauses |
 | **P3 `visual`** | `page_image` (`150 dpi` PNG cache) | `by_page` single-page unit | Cloud `vlm_page_embed` or local GPU `ColQwen2.5` (`maxsim`) | `Qwen3-VL-32B-Instruct` | Stamped scans without text layers & formula boxes |
+| **P4 `smart` ★** | `smart_hybrid` (per-page text/image router) | `smart_hybrid` (section text + visual scan pages) | `hybrid_multimodal` (on-demand scan VLM captioning) + `hybrid_rrf` + Rerank | `smart_router` (Flash for text/table, VLM when image hit) | **Production enterprise mixed-PDF sweet spot (94% acc at ~50% lower TCO)** |
 
 > [!NOTE]
 > **Cross-Family Independent Judge Rule (SPEC J12)**: The default judge (`zai-org/GLM-5.3` in [`ragdoctor/configs/judge.yaml`](ragdoctor/configs/judge.yaml)) is strictly from a **different model vendor and family** than both P1/P2 (`DeepSeek`) and P3 (`Qwen-VL`), preventing correlated table-reading errors. The CLI blocks identical judge/generator models and warns on shared model families.
@@ -201,7 +218,7 @@ uv run ragdoctor agree runs/exp1 --sample 30 --out annotations.jsonl
 2. **Mutually Exclusive 3-Way Failure Decomposition**: `1 − Correctness ≡ parse_loss + rank_loss + prl` (verified per bucket to `< 1e-9` in tests), turning raw error rates into concrete engineering actions.
 3. **De-Anchored Judge, Citation F1 & Negative Rejection**: 4-class rubric (`CORRECT / PARTIAL / INCORRECT / ABSTAIN`) with mandatory `reason → missing_points → label` JSON ordering, zero-cost ALCE-style **Citation Precision / Recall / F1** + phantom page detection, zero-cost unanswerable negative-rejection scoring, and honest `no_judgeable_context` tracking on pure raster scans.
 4. **Honest Production Cost Ledger**: `provider:model` pricing keys, cold-start token restoration on local cache hits, and explicit `?` markers (never silent `¥0`) when pricing entries are missing.
-5. **619 Deterministic Offline Tests**: Full test suite runs without network access via `httpx.MockTransport` and frozen prompt hash contracts:
+5. **625 Deterministic Offline Tests**: Full test suite runs without network access via `httpx.MockTransport` and frozen prompt hash contracts:
 
 ```bash
 uv run pytest -q
@@ -220,7 +237,7 @@ ragdoctor/
 ├── datasets/cdocrag-mini/   # 8 multi-page Chinese PDFs (39 pages) + 40 4-domain QAs + reproducible generator
 ├── examples/                # 5 lightweight sample PDFs + single-chat-key hybrid YAML pipeline example
 ├── docs/                    # Methodology guide (GUIDE.md), M2 design specs, and showcase visual assets
-├── tests/                   # 619 offline unit & end-to-end contract tests
+├── tests/                   # 625 offline unit & end-to-end contract tests
 └── Dockerfile               # Ready-to-run container image
 ```
 

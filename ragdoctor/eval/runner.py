@@ -339,14 +339,18 @@ def _summarize(
         if v is not None:
             verdicts_by_key[(v.pipeline, v.qid)] = v
     records_by_pipeline: dict[str, list[RunRecord]] = {}
+    seen_pipe_order: list[str] = []
     for record in records:
-        records_by_pipeline.setdefault(record.pipeline, []).append(record)
+        if record.pipeline not in records_by_pipeline:
+            seen_pipe_order.append(record.pipeline)
+            records_by_pipeline[record.pipeline] = []
+        records_by_pipeline[record.pipeline].append(record)
 
     buckets = {bucket_of(q) for q in queries} | {
         bucket_of(r) for r in records if not r.error
     }
     bucket_reports: list[BucketReport] = []
-    for name in sorted(records_by_pipeline):
+    for name in seen_pipe_order:
         pipe_records = [r for r in records_by_pipeline[name] if not r.error]
         for bucket in _ordered_buckets(buckets) + [OVERALL_BUCKET]:
             if bucket == OVERALL_BUCKET:
