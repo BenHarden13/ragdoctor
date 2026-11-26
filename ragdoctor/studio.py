@@ -14,7 +14,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
+import csv
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import platform
@@ -36,7 +40,14 @@ from ragdoctor import __version__
 from ragdoctor.chunkers.tokenizer import tokenizer_asset_path
 from ragdoctor.core.config import BUILTIN_CONFIG_DIR, builtin_pipelines, load_prices
 from ragdoctor.core.env import load_env_file
-from ragdoctor.core.schema import Chunk, Evidence, IndexRecord, Query, RunRecord, TokenUsage
+from ragdoctor.core.schema import (
+    Chunk,
+    Evidence,
+    IndexRecord,
+    Query,
+    RunRecord,
+    TokenUsage,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024  # 30 MB 上传上限
@@ -186,7 +197,7 @@ class StudioResponse:
         return json.loads(self.body.decode("utf-8"))
 
     @classmethod
-    def make_json(cls, payload: Any, status: int = 200) -> "StudioResponse":
+    def make_json(cls, payload: Any, status: int = 200) -> StudioResponse:
         raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
         return cls(
             status=status,
@@ -258,7 +269,7 @@ class _OfflineSmartPipeline:
         for pdf_path in pdf_paths:
             try:
                 doc = parser.parse(pdf_path)
-            except Exception:
+            except (OSError, RuntimeError, ValueError):
                 continue
             doc_has_text = False
             for page in doc.pages:
@@ -400,8 +411,10 @@ class StudioApp:
         self._pipe_locks: dict[tuple[str, str, str], threading.Lock] = {}
         self._pipeline_cache: dict[tuple[str, str, str], Any] = {}
         self._index_record_cache: dict[tuple[str, str, str], IndexRecord] = {}
+        self._mounted_corpora: dict[str, tuple[str, Path]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._loop_thread: threading.Thread | None = None
+        self._load_mounted_corpora()
 
     # ------------------------------------------------------------------
     # 生命周期与异步协程调度器（复用连接池并兼容外部已有事件循环）
@@ -448,26 +461,71 @@ class StudioApp:
                 for p in pipes:
                     close_fn = getattr(p, "aclose", None)
                     if callable(close_fn):
-                        try:
+                        with contextlib.suppress(Exception):
                             await close_fn()
-                        except Exception:
-                            pass
 
-            try:
+            with contextlib.suppress(Exception):
                 asyncio.run_coroutine_threadsafe(_cleanup(), loop).result(timeout=5.0)
-            except Exception:
-                pass
             loop.call_soon_threadsafe(loop.stop)
             if thread is not None:
                 thread.join(timeout=2.0)
 
     # ------------------------------------------------------------------
-    # 一、语料库管理、安全上传与 PDF 物理页渲染
+    # 一、语料库管理、本地目录挂载、安全上传删除与 PDF 物理页渲染
     # ------------------------------------------------------------------
+    def _corpora_registry_path(self) -> Path:
+        return self.workspace / "runs" / "studio_corpora.json"
+
+    @staticmethod
+    def _list_pdf_files(cdir: Path) -> list[Path]:
+        if not cdir.is_dir():
+            return []
+        return sorted(
+            (p for p in cdir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+            key=lambda p: p.name.lower(),
+        )
+
+    def _load_mounted_corpora(self) -> None:
+        reg_path = self._corpora_registry_path()
+        if not reg_path.is_file():
+            return
+        try:
+            raw = json.loads(reg_path.read_text(encoding="utf-8"))
+            entries = raw.get("corpora") if isinstance(raw, dict) else []
+            if not isinstance(entries, list):
+                return
+            with self._lock:
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    cid = str(item.get("id") or "").strip()
+                    label = str(item.get("label") or "").strip()
+                    p_str = str(item.get("path") or "").strip()
+                    if not cid or not p_str:
+                        continue
+                    p_obj = Path(p_str)
+                    if p_obj.is_dir():
+                        self._mounted_corpora[cid] = (label or p_obj.name, p_obj.resolve())
+        except (OSError, ValueError, TypeError):
+            return
+
+    def _save_mounted_corpora(self) -> None:
+        reg_path = self._corpora_registry_path()
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            items = [
+                {"id": cid, "label": label, "path": str(cdir)}
+                for cid, (label, cdir) in self._mounted_corpora.items()
+            ]
+        reg_path.write_text(
+            json.dumps({"corpora": items}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
     def _corpus_definitions(self) -> dict[str, tuple[str, Path]]:
-        return {
+        defs: dict[str, tuple[str, Path]] = {
             "cdocrag-mini": (
-                "CDocRAG-mini（四域复杂文档基准）",
+                "CDocRAG-mini（内置四域基准）",
                 self.workspace / "datasets" / "cdocrag-mini",
             ),
             "examples": (
@@ -475,10 +533,85 @@ class StudioApp:
                 self.workspace / "examples",
             ),
             "studio_uploads": (
-                "Studio Uploads（拖拽上传自有 PDF）",
+                "已上传文档（studio_uploads）",
                 self.workspace / "runs" / "studio_uploads",
             ),
         }
+        with self._lock:
+            for cid, (label, cdir) in self._mounted_corpora.items():
+                if cid not in defs:
+                    defs[cid] = (f"{label}（本地挂载）", cdir)
+        return defs
+
+    def mount_corpus(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(payload.get("path") or "").strip().strip('"').strip("'")
+        if not raw_path:
+            raise StudioBadRequestError("请填写要挂载的本地文件夹路径 (path)")
+        candidate = Path(raw_path).expanduser()
+        target_dir = (
+            candidate.resolve()
+            if candidate.is_absolute()
+            else (self.workspace / candidate).resolve()
+        )
+        if not target_dir.exists() or not target_dir.is_dir():
+            raise StudioBadRequestError(f"本地目录不存在或不是有效文件夹: {raw_path}")
+
+        pdf_files = self._list_pdf_files(target_dir)
+        if not pdf_files:
+            raise StudioBadRequestError(f"目录 {target_dir} 下未找到任何 .pdf 文件")
+
+        raw_label = str(payload.get("label") or "").strip()
+        label = raw_label or target_dir.name or "本地文档库"
+
+        with self._lock:
+            existing_id = next(
+                (cid for cid, (_, p) in self._mounted_corpora.items() if p == target_dir),
+                None,
+            )
+            if existing_id:
+                cid = existing_id
+            else:
+                slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", target_dir.name).strip("_").lower() or "local"
+                short_hash = hashlib.sha1(str(target_dir).encode("utf-8")).hexdigest()[:6]
+                cid = f"mount-{slug[:20]}-{short_hash}"
+            self._mounted_corpora[cid] = (label, target_dir)
+
+        self._save_mounted_corpora()
+        self.invalidate_corpus_cache(cid)
+
+        total_pages = 0
+        for pdf_path in pdf_files:
+            with (
+                contextlib.suppress(OSError, RuntimeError, ValueError),
+                fitz.open(pdf_path) as pdf,
+            ):
+                total_pages += len(pdf)
+
+        return {
+            "status": "ok",
+            "corpus": {
+                "id": cid,
+                "name": f"{label}（本地挂载）",
+                "label": label,
+                "path": target_dir.as_posix(),
+                "doc_count": len(pdf_files),
+                "total_pages": total_pages,
+                "has_qa": (target_dir / "qa.jsonl").is_file(),
+                "mounted": True,
+            },
+        }
+
+    def unmount_corpus(self, corpus_id: str) -> dict[str, Any]:
+        cid = (corpus_id or "").strip()
+        if not cid:
+            raise StudioBadRequestError("缺少参数 id")
+        with self._lock:
+            if cid not in self._mounted_corpora:
+                raise StudioNotFoundError(f"未找到已挂载语料库: {cid}")
+            self._mounted_corpora.pop(cid, None)
+        self._save_mounted_corpora()
+        invalidated = self.invalidate_corpus_cache(cid)
+        return {"status": "ok", "unmounted": cid, "cache_invalidated": invalidated}
 
     def _resolve_corpus_dir(self, corpus: str, *, ensure_builtin: bool = False) -> tuple[str, str, Path]:
         norm = (corpus or "").strip()
@@ -540,27 +673,28 @@ class StudioApp:
 
     def list_corpora(self) -> dict[str, Any]:
         corpora_out: list[dict[str, Any]] = []
+        with self._lock:
+            mounted_ids = set(self._mounted_corpora.keys())
         for cid, (label, cdir) in self._corpus_definitions().items():
             if cid == "studio_uploads":
                 cdir.mkdir(parents=True, exist_ok=True)
             docs_info: list[dict[str, Any]] = []
             total_pages = 0
-            if cdir.is_dir():
-                for pdf_path in sorted(cdir.glob("*.pdf")):
+            for pdf_path in self._list_pdf_files(cdir):
+                pages = 0
+                try:
+                    with fitz.open(pdf_path) as pdf:
+                        pages = len(pdf)
+                except (OSError, RuntimeError, ValueError):
                     pages = 0
-                    try:
-                        with fitz.open(pdf_path) as pdf:
-                            pages = len(pdf)
-                    except Exception:
-                        pages = 0
-                    total_pages += pages
-                    docs_info.append(
-                        {
-                            "doc": pdf_path.name,
-                            "pages": pages,
-                            "size_bytes": pdf_path.stat().st_size,
-                        }
-                    )
+                total_pages += pages
+                docs_info.append(
+                    {
+                        "doc": pdf_path.name,
+                        "pages": pages,
+                        "size_bytes": pdf_path.stat().st_size,
+                    }
+                )
             rel_path = (
                 cdir.relative_to(self.workspace).as_posix()
                 if cdir.is_relative_to(self.workspace)
@@ -574,6 +708,7 @@ class StudioApp:
                     "doc_count": len(docs_info),
                     "total_pages": total_pages,
                     "has_qa": (cdir / "qa.jsonl").is_file(),
+                    "mounted": cid in mounted_ids,
                     "docs": docs_info,
                 }
             )
@@ -633,7 +768,7 @@ class StudioApp:
         try:
             with fitz.open(stream=raw_bytes, filetype="pdf") as pdf:
                 pages = len(pdf)
-        except Exception:
+        except (OSError, RuntimeError, ValueError):
             pages = 0
 
         target.write_bytes(raw_bytes)
@@ -644,6 +779,17 @@ class StudioApp:
             "filename": safe_name,
             "size_bytes": len(raw_bytes),
             "pages": pages,
+            "cache_invalidated": invalidated,
+        }
+
+    def delete_uploaded_pdf(self, doc_name: str) -> dict[str, Any]:
+        pdf_path = self._resolve_safe_pdf("studio_uploads", doc_name)
+        pdf_path.unlink()
+        invalidated = self.invalidate_corpus_cache("studio_uploads")
+        return {
+            "status": "ok",
+            "corpus": "studio_uploads",
+            "deleted": pdf_path.name,
             "cache_invalidated": invalidated,
         }
 
@@ -677,16 +823,19 @@ class StudioApp:
             return self._pipe_locks[key]
 
     def _build_unindexed_pipeline(self, mode: str, pipe_name: str, docs_dir: Path) -> Any:
-        cache_root = self.workspace / ".ragdoctor_cache" / "studio_pages" / docs_dir.name
+        dir_key = (
+            docs_dir.name
+            if docs_dir.is_relative_to(self.workspace)
+            else f"{docs_dir.name}_{hashlib.sha1(str(docs_dir).encode('utf-8')).hexdigest()[:8]}"
+        )
+        cache_root = self.workspace / ".ragdoctor_cache" / "studio_pages" / dir_key
         if mode == "offline":
             import ragdoctor.demo as demo_mod
 
             single_builder = getattr(demo_mod, "_build_offline_pipeline", None)
             if callable(single_builder):
-                try:
+                with contextlib.suppress(Exception):
                     return single_builder(pipe_name, docs_dir)
-                except Exception:
-                    pass
 
             pool = demo_mod.build_offline_demo_pipelines(docs_dir, cache_dir=cache_root)
             if pipe_name in pool:
@@ -701,7 +850,11 @@ class StudioApp:
             from ragdoctor.core.config import load_pipeline
             from ragdoctor.pipeline import build_pipeline
 
-            load_env_file()
+            ws_env = self.workspace / ".env"
+            if ws_env.is_file():
+                load_env_file(ws_env)
+            else:
+                load_env_file()
             try:
                 cfg = load_pipeline(pipe_name)
                 return build_pipeline(cfg)
@@ -734,10 +887,10 @@ class StudioApp:
                 if key in self._pipeline_cache and key in self._index_record_cache:
                     return self._pipeline_cache[key], self._index_record_cache[key], True
 
-            pdf_files = list(docs_dir.glob("*.pdf"))
+            pdf_files = self._list_pdf_files(docs_dir)
             if not pdf_files:
                 raise StudioBadRequestError(
-                    f"语料库 '{corpus_id}' 当前没有任何 PDF 文件，请先上传 PDF 或切换至 CDocRAG-mini"
+                    f"语料库 '{corpus_id}' 当前没有任何 PDF 文件，请先上传 PDF 或切换语料库"
                 )
 
             pipe = self._build_unindexed_pipeline(mode, pipe_name, docs_dir)
@@ -923,7 +1076,7 @@ class StudioApp:
                     "routed_branch": None,
                     "index_cached": False,
                 }
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 formatted = {
                     "pipeline": pname,
                     "status": "error",
@@ -1026,8 +1179,7 @@ class StudioApp:
     def _resolve_run_dir(self, name_or_rel: str) -> tuple[str, Path]:
         runs_root = (self.workspace / "runs").resolve()
         raw = (name_or_rel or "").strip().replace("\\", "/").strip("/")
-        if raw.startswith("runs/"):
-            raw = raw[len("runs/") :]
+        raw = raw.removeprefix("runs/")
         if not raw or ".." in raw.split("/"):
             raise StudioForbiddenError(f"非法实验名称: {name_or_rel!r}")
         candidate = (runs_root / raw).resolve()
@@ -1053,7 +1205,7 @@ class StudioApp:
             try:
                 manifest = json.loads(man_path.read_text(encoding="utf-8"))
                 summary = json.loads(sum_path.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, ValueError):
                 continue
 
             rel_name = run_dir.relative_to(runs_root).as_posix()
@@ -1091,6 +1243,7 @@ class StudioApp:
                     "warnings_count": len(summary.get("warnings") or []),
                     "has_saved_html": html_sibling.is_file() or html_inside.is_file(),
                     "report_url": f"/api/runs/{urllib.parse.quote(rel_name)}/report",
+                    "csv_url": f"/api/runs/{urllib.parse.quote(rel_name)}/export.csv",
                 }
             )
 
@@ -1203,9 +1356,316 @@ class StudioApp:
             "status": "ok",
             "name": "demo",
             "report_url": "/api/runs/demo/report",
+            "csv_url": "/api/runs/demo/export.csv",
             "manifest": data["manifest"],
             "summary": data["summary"],
         }
+
+    @staticmethod
+    def _parse_evidence_spec(spec_text: str) -> list[Evidence]:
+        ev_list: list[Evidence] = []
+        if not spec_text.strip():
+            return ev_list
+        for chunk in re.split(r"[,，;；]+", spec_text.strip()):
+            token = chunk.strip()
+            if not token:
+                continue
+            m = re.match(
+                r"^《?\s*([^》#:]+?\.pdf)\s*》?\s*(?:[#:]|\s*第|\s*[pP])\s*(\d+)\s*页?$",
+                token,
+                flags=re.IGNORECASE,
+            )
+            if m:
+                doc_id = Path(m.group(1).strip()).name
+                page_no = int(m.group(2))
+                if page_no >= 1:
+                    ev_list.append(Evidence(doc=doc_id, page=page_no))
+        return ev_list
+
+    @classmethod
+    def _parse_custom_queries(cls, questions_text: str, questions_list: Any = None) -> list[Query]:
+        queries: list[Query] = []
+        if isinstance(questions_list, list) and questions_list:
+            for idx, item in enumerate(questions_list, start=1):
+                if isinstance(item, str):
+                    line = item.strip()
+                    if not line:
+                        continue
+                    parts = [p.strip() for p in re.split(r"[|｜]", line)]
+                    q_txt = parts[0] if parts else ""
+                    ref_txt = parts[1] if len(parts) >= 2 and parts[1] else None
+                    ev_objs = cls._parse_evidence_spec(parts[2]) if len(parts) >= 3 else []
+                    if q_txt:
+                        queries.append(
+                            Query(
+                                qid=f"q{idx:03d}",
+                                question=q_txt,
+                                reference_answer=ref_txt,
+                                evidence=ev_objs,
+                                meta={"domain": "custom"},
+                            )
+                        )
+                elif isinstance(item, dict):
+                    q_txt = str(item.get("question") or "").strip()
+                    if not q_txt:
+                        continue
+                    ref_raw = str(item.get("reference_answer") or "").strip() or None
+                    raw_ev = item.get("evidence") or []
+                    ev_objs = []
+                    if isinstance(raw_ev, list):
+                        for e in raw_ev:
+                            if isinstance(e, dict) and e.get("doc") and e.get("page"):
+                                ev_objs.append(
+                                    Evidence(doc=str(e["doc"]).strip(), page=int(e["page"]))
+                                )
+                    elif isinstance(raw_ev, str):
+                        ev_objs = cls._parse_evidence_spec(raw_ev)
+                    queries.append(
+                        Query(
+                            qid=str(item.get("qid") or f"q{idx:03d}"),
+                            question=q_txt,
+                            reference_answer=ref_raw,
+                            evidence=ev_objs,
+                            meta=dict(item.get("meta") or {"domain": "custom"}),
+                        )
+                    )
+            return queries
+
+        lines = [ln.strip() for ln in (questions_text or "").splitlines()]
+        idx = 0
+        for line in lines:
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in re.split(r"[|｜]", line)]
+            q_txt = parts[0] if parts else ""
+            if not q_txt:
+                continue
+            idx += 1
+            ref_txt = parts[1] if len(parts) >= 2 and parts[1] else None
+            ev_objs = cls._parse_evidence_spec(parts[2]) if len(parts) >= 3 else []
+            queries.append(
+                Query(
+                    qid=f"q{idx:03d}",
+                    question=q_txt,
+                    reference_answer=ref_txt,
+                    evidence=ev_objs,
+                    meta={"domain": "custom"},
+                )
+            )
+        return queries
+
+    def create_eval_run(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from ragdoctor.demo import _DeterministicRubricJudge, load_qa
+        from ragdoctor.eval.runner import run_suite
+        from ragdoctor.report.html import render_html
+
+        raw_name = str(payload.get("run_name") or payload.get("name") or "").strip()
+        if not raw_name:
+            raw_name = f"eval_{time.strftime('%Y%m%d_%H%M%S')}"
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_\-\u4e00-\u9fff]{1,64}", raw_name)
+            or raw_name in ("studio_uploads", ".", "..")
+            or raw_name.startswith(".")
+        ):
+            raise StudioBadRequestError(
+                f"任务名称不合法: {raw_name!r}（仅允许字母、数字、中文、下划线与连字符）"
+            )
+
+        runs_root = (self.workspace / "runs").resolve()
+        runs_root.mkdir(parents=True, exist_ok=True)
+        out_dir = (runs_root / raw_name).resolve()
+        if out_dir == runs_root or not out_dir.is_relative_to(runs_root):
+            raise StudioForbiddenError("非法的评测输出目录")
+
+        corpus_raw = str(payload.get("corpus") or "cdocrag-mini").strip()
+        corpus_id, _, docs_dir = self._resolve_corpus_dir(corpus_raw, ensure_builtin=True)
+        if not self._list_pdf_files(docs_dir):
+            raise StudioBadRequestError(f"语料库 '{corpus_id}' 下没有 PDF 文件，无法启动评测")
+
+        mode = str(payload.get("mode") or "offline").strip().lower()
+        if mode not in ("offline", "live"):
+            raise StudioBadRequestError("mode 仅支持 'offline' 或 'live'")
+
+        req_pipes = payload.get("pipelines")
+        if not req_pipes or not isinstance(req_pipes, list):
+            req_pipes = ["baseline", "strong"]
+        pipeline_names = [str(p).strip() for p in req_pipes if str(p).strip()]
+        if not pipeline_names:
+            raise StudioBadRequestError("请至少勾选一条参评管线")
+
+        use_corpus_qa = bool(payload.get("use_corpus_qa", False)) or (
+            str(payload.get("question_source") or "").strip() == "qa_file"
+        )
+        qa_path_arg: Path | None = None
+        if use_corpus_qa:
+            qa_file = docs_dir / "qa.jsonl"
+            if not qa_file.is_file():
+                raise StudioBadRequestError(
+                    f"语料库 '{corpus_id}' 目录下未找到 qa.jsonl，请改用文本框粘贴问题"
+                )
+            queries = load_qa(qa_file)
+            qa_path_arg = qa_file
+        else:
+            queries = self._parse_custom_queries(
+                str(payload.get("questions_text") or ""),
+                payload.get("questions"),
+            )
+        if not queries:
+            raise StudioBadRequestError("题目列表为空：请粘贴问题（每行一题）或选用已有 qa.jsonl")
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if qa_path_arg is None:
+            custom_qa_path = out_dir / "input_qa.jsonl"
+            custom_qa_path.write_text(
+                "\n".join(q.model_dump_json() for q in queries) + "\n",
+                encoding="utf-8",
+            )
+            qa_path_arg = custom_qa_path
+
+        pipes = [self._build_unindexed_pipeline(mode, pname, docs_dir) for pname in pipeline_names]
+
+        judge_obj: Any = None
+        has_ref = any(bool((q.reference_answer or "").strip()) for q in queries)
+        if has_ref:
+            if mode == "live":
+                try:
+                    from ragdoctor.eval.judge import CorrectnessJudge, load_judge_config
+
+                    ws_env = self.workspace / ".env"
+                    if ws_env.is_file():
+                        load_env_file(ws_env)
+                    judge_obj = CorrectnessJudge(load_judge_config())
+                except Exception:  # noqa: BLE001
+                    judge_obj = _DeterministicRubricJudge()
+            else:
+                judge_obj = _DeterministicRubricJudge()
+
+        async def _exec_suite() -> None:
+            try:
+                await run_suite(
+                    pipes,
+                    queries,
+                    docs_dir=docs_dir,
+                    out_dir=out_dir,
+                    qa_path=qa_path_arg,
+                    prices=load_prices(),
+                    judge=judge_obj,
+                    resume=False,
+                    force=True,
+                )
+            finally:
+                for p in pipes:
+                    close_fn = getattr(p, "aclose", None)
+                    if callable(close_fn):
+                        with contextlib.suppress(Exception):
+                            await close_fn()
+
+        self._run_async(_exec_suite())
+
+        man_path = out_dir / "manifest.json"
+        if man_path.is_file() and mode == "offline":
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                man_data = json.loads(man_path.read_text(encoding="utf-8"))
+                man_data["demo_offline_mode"] = True
+                man_data["corpus_id"] = corpus_id
+                man_path.write_text(
+                    json.dumps(man_data, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+
+        html_content = render_html(out_dir)
+        (out_dir / "report.html").write_text(html_content, encoding="utf-8")
+
+        run_info = self.get_run(raw_name)
+        return {
+            "status": "ok",
+            "name": raw_name,
+            "corpus": corpus_id,
+            "mode": mode,
+            "qa_count": len(queries),
+            "pipelines": pipeline_names,
+            "report_url": f"/api/runs/{urllib.parse.quote(raw_name)}/report",
+            "csv_url": f"/api/runs/{urllib.parse.quote(raw_name)}/export.csv",
+            "manifest": run_info["manifest"],
+            "summary": run_info["summary"],
+        }
+
+    def export_run_csv(self, name: str) -> bytes:
+        from ragdoctor.eval.citation import extract_citations
+        from ragdoctor.eval.judge import is_abstention
+        from ragdoctor.eval.runner import RUNS_FILENAME, load_records
+
+        clean_name, run_dir = self._resolve_run_dir(name)
+        runs_path = run_dir / RUNS_FILENAME
+        if not runs_path.is_file():
+            raise StudioNotFoundError(f"实验 {clean_name} 缺少逐题记录文件 {RUNS_FILENAME}")
+
+        ref_map: dict[str, tuple[str, str]] = {}
+        for cand_qa in (run_dir / "input_qa.jsonl",):
+            if cand_qa.is_file():
+                for ln in cand_qa.read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    with contextlib.suppress(ValueError, TypeError):
+                        obj = json.loads(ln)
+                        qid = str(obj.get("qid") or "")
+                        ref_ans = str(obj.get("reference_answer") or "")
+                        evs = obj.get("evidence") or []
+                        ev_str = "; ".join(
+                            f"{e.get('doc')}#{e.get('page')}"
+                            for e in evs
+                            if isinstance(e, dict) and e.get("doc")
+                        )
+                        ref_map[qid] = (ref_ans, ev_str)
+
+        records = load_records(runs_path, dedupe=True)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "qid",
+                "pipeline",
+                "question",
+                "reference_answer",
+                "gold_evidence",
+                "answer",
+                "citations",
+                "abstained",
+                "verdict",
+                "latency_ms",
+                "cost_rmb",
+                "error",
+            ]
+        )
+        for rec in records:
+            cites = "; ".join(f"{c.doc}#p{c.page}" for c in extract_citations(rec.answer or ""))
+            total_ms = round(
+                float(rec.latency_ms.get("total", sum(rec.latency_ms.values()))), 2
+            )
+            ref_ans, gold_ev = ref_map.get(rec.qid, ("", ""))
+            verdict_lbl = ""
+            if isinstance(rec.meta, dict) and rec.meta.get("verdict"):
+                v_raw = rec.meta["verdict"]
+                verdict_lbl = v_raw.get("label", "") if isinstance(v_raw, dict) else str(v_raw)
+            elif ref_ans and rec.answer:
+                verdict_lbl = self._score_reference_rubric(ref_ans, rec.answer)["label"]
+            writer.writerow(
+                [
+                    rec.qid,
+                    rec.pipeline,
+                    rec.question,
+                    ref_ans,
+                    gold_ev,
+                    rec.answer,
+                    cites,
+                    "yes" if is_abstention(rec.answer or "") else "no",
+                    verdict_lbl,
+                    total_ms,
+                    round(float(rec.cost_rmb or 0.0), 6),
+                    rec.error or "",
+                ]
+            )
+        # UTF-8 with BOM 保障 Windows Excel 双击直接正常显示中文
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
     def compare_experiments(
         self,
@@ -1247,7 +1707,13 @@ class StudioApp:
             raw_yaml = fallback_cfg.read_text(encoding="utf-8").strip()
             yaml_code = (
                 f"# RAGDoctor 推荐投产配置：{recommended}\n"
-                + re.sub(r"^name:\s*\S+", f"name: {recommended}", raw_yaml, count=1, flags=re.M)
+                + re.sub(
+                    r"^name:\s*\S+",
+                    f"name: {recommended}",
+                    raw_yaml,
+                    count=1,
+                    flags=re.MULTILINE,
+                )
             )
         else:
             yaml_code = f"name: {recommended}\nparser:\n  name: pymupdf_struct\n"
@@ -1337,7 +1803,7 @@ class StudioApp:
                     if "smart" in sum_pipes:
                         summary_arg = loaded_sum
                         calibrated_from = run_name
-                except Exception:
+                except (OSError, ValueError, TypeError):
                     summary_arg = None
 
             tco_res = estimate_production_tco(
@@ -1513,8 +1979,142 @@ class StudioApp:
         }
 
     # ------------------------------------------------------------------
-    # 五、系统环境与密钥就绪自检（零重依赖快速探测）
+    # 五、系统环境、API 密钥在线脱敏配置与连通性自检
     # ------------------------------------------------------------------
+    @staticmethod
+    def _mask_secret(raw: str) -> str:
+        val = (raw or "").strip()
+        if not val:
+            return ""
+        if len(val) <= 6:
+            return "****"
+        if len(val) <= 10:
+            return f"{val[:2]}****{val[-2:]}"
+        if val.startswith("sk-"):
+            return f"sk-****{val[-4:]}"
+        return f"{val[:3]}****{val[-4:]}"
+
+    def _read_workspace_env_map(self) -> dict[str, str]:
+        env_path = self.workspace / ".env"
+        result: dict[str, str] = {}
+        if not env_path.is_file():
+            return result
+        with contextlib.suppress(OSError, ValueError):
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export ") :].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                key = k.strip()
+                val = v.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                    val = val[1:-1]
+                if key:
+                    result[key] = val
+        return result
+
+    def _effective_key_value(self, env_name: str, ws_map: dict[str, str] | None = None) -> str:
+        file_map = ws_map if ws_map is not None else self._read_workspace_env_map()
+        if env_name in file_map and file_map[env_name].strip():
+            val = file_map[env_name].strip()
+            os.environ.setdefault(env_name, val)
+            return os.environ.get(env_name, val).strip()
+        return os.environ.get(env_name, "").strip()
+
+    def get_env_config(self) -> dict[str, Any]:
+        ws_env = self.workspace / ".env"
+        if ws_env.is_file():
+            load_env_file(ws_env)
+        ws_map = self._read_workspace_env_map()
+        keys_out: list[dict[str, Any]] = []
+        for env_name, desc, _ in _KNOWN_KEYS:
+            val = self._effective_key_value(env_name, ws_map)
+            keys_out.append(
+                {
+                    "name": env_name,
+                    "description": desc,
+                    "configured": bool(val),
+                    "masked": self._mask_secret(val) if val else "",
+                }
+            )
+        return {
+            "status": "ok",
+            "env_file": ".env",
+            "ready_live": any(item["configured"] for item in keys_out),
+            "keys": keys_out,
+        }
+
+    def save_env_config(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_keys = payload.get("keys")
+        if raw_keys is None or not isinstance(raw_keys, dict):
+            raise StudioBadRequestError("请求体需包含对象字段 keys，例如 {'keys': {'SILICONFLOW_API_KEY': 'sk-...'}}")
+
+        updates: dict[str, str] = {}
+        for k_raw, v_raw in raw_keys.items():
+            k = str(k_raw or "").strip()
+            if not k:
+                continue
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}_API_KEY", k):
+                raise StudioBadRequestError(f"不允许写入非 API_KEY 环境变量: {k!r}")
+            if v_raw is None:
+                continue
+            v = str(v_raw).strip()
+            if not v or "****" in v:
+                continue
+            if "\n" in v or "\r" in v or "\x00" in v:
+                raise StudioBadRequestError(f"密钥 {k} 包含非法换行或控制字符")
+            updates[k] = v
+
+        env_path = self.workspace / ".env"
+        if updates:
+            existing_lines: list[str] = []
+            if env_path.is_file():
+                existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+
+            written: set[str] = set()
+            new_lines: list[str] = []
+            key_line_re = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=")
+            for ln in existing_lines:
+                m = key_line_re.match(ln)
+                if m and m.group(1) in updates:
+                    k_hit = m.group(1)
+                    if k_hit not in written:
+                        new_lines.append(f"{k_hit}={updates[k_hit]}")
+                        written.add(k_hit)
+                else:
+                    new_lines.append(ln)
+
+            for k_rem, v_rem in updates.items():
+                if k_rem not in written:
+                    new_lines.append(f"{k_rem}={v_rem}")
+
+            env_path.parent.mkdir(parents=True, exist_ok=True)
+            env_path.write_text("\n".join(new_lines).rstrip("\n") + "\n", encoding="utf-8")
+
+            for k_up, v_up in updates.items():
+                os.environ[k_up] = v_up
+
+        live_invalidated = 0
+        with self._lock:
+            live_keys = [ck for ck in self._pipeline_cache if ck[1] == "live"]
+            for ck in live_keys:
+                self._pipeline_cache.pop(ck, None)
+                self._index_record_cache.pop(ck, None)
+                live_invalidated += 1
+
+        cfg_state = self.get_env_config()
+        return {
+            "status": "ok",
+            "updated": sorted(updates.keys()),
+            "live_cache_invalidated": live_invalidated,
+            "ready_live": cfg_state["ready_live"],
+            "keys": cfg_state["keys"],
+        }
+
     @staticmethod
     def _ping_gateway(url: str, key: str, *, env_name: str = "", timeout: float = 8.0) -> tuple[bool, str]:
         try:
@@ -1535,7 +2135,12 @@ class StudioApp:
             return False, f"网络不可达 ({type(exc).__name__})"
 
     def doctor(self, *, ping: bool = False) -> dict[str, Any]:
-        load_env_file()
+        ws_env = self.workspace / ".env"
+        if ws_env.is_file():
+            load_env_file(ws_env)
+        else:
+            load_env_file()
+        ws_map = self._read_workspace_env_map()
         checks: list[dict[str, str]] = [
             {
                 "category": "运行环境",
@@ -1589,13 +2194,14 @@ class StudioApp:
                 "category": "基准数据",
                 "item": "CDocRAG-mini 四域数据集",
                 "status": "OK" if cdoc_qa.is_file() else "OPTIONAL",
-                "note": "已就绪（8 PDF / 40 道四域考题）" if cdoc_qa.is_file() else "首次竞技或点击重跑基准将自动生成",
+                "note": "已就绪（8 PDF / 40 道四域考题）" if cdoc_qa.is_file() else "首次运行或点击重跑基准将自动生成",
             }
         )
 
         keys_status: dict[str, bool] = {}
         for env_name, desc, url in _KNOWN_KEYS:
-            val = os.environ.get(env_name, "").strip()
+            val = self._effective_key_value(env_name, ws_map)
+            masked = self._mask_secret(val)
             if not val:
                 keys_status[env_name] = False
                 checks.append(
@@ -1603,7 +2209,7 @@ class StudioApp:
                         "category": "API 密钥",
                         "item": env_name,
                         "status": "OPTIONAL",
-                        "note": f"未配置（已隐藏明文）· {desc}",
+                        "note": f"未配置 · {desc}",
                     }
                 )
             elif ping:
@@ -1614,7 +2220,7 @@ class StudioApp:
                         "category": "API 密钥",
                         "item": env_name,
                         "status": "OK" if ok else "WARN",
-                        "note": f"{msg} · {desc}",
+                        "note": f"{masked} · {msg} · {desc}",
                     }
                 )
             else:
@@ -1624,7 +2230,7 @@ class StudioApp:
                         "category": "API 密钥",
                         "item": env_name,
                         "status": "OK",
-                        "note": f"已配置环境变量（点击右上角「实测网关连通性」可在线探活）· {desc}",
+                        "note": f"已配置 ({masked})，点击「测试连接」可验证连通性 · {desc}",
                     }
                 )
 
@@ -1713,13 +2319,53 @@ class StudioApp:
             if verb == "GET" and path == "/api/corpora":
                 return StudioResponse.make_json(self.list_corpora())
 
+            if verb == "POST" and path == "/api/corpora/mount":
+                data = self._parse_json_body(body)
+                return StudioResponse.make_json(self.mount_corpus(data))
+
+            if verb == "DELETE" and path == "/api/corpora/mount":
+                cid = _q1("id", "")
+                if not cid and body:
+                    cid = str(self._parse_json_body(body).get("id") or "")
+                return StudioResponse.make_json(self.unmount_corpus(cid))
+
             if verb == "POST" and path == "/api/upload-pdf":
                 data = self._parse_json_body(body)
+                files_batch = data.get("files")
+                if isinstance(files_batch, list):
+                    if not files_batch:
+                        raise StudioBadRequestError("files 列表不能为空")
+                    uploaded = []
+                    for fitem in files_batch:
+                        if not isinstance(fitem, dict):
+                            raise StudioBadRequestError("files 每项必须为对象")
+                        uploaded.append(
+                            self.upload_pdf(
+                                filename=str(fitem.get("filename") or ""),
+                                content_b64=str(fitem.get("content_b64") or ""),
+                            )
+                        )
+                    return StudioResponse.make_json(
+                        {"status": "ok", "corpus": "studio_uploads", "uploaded": uploaded}
+                    )
                 res = self.upload_pdf(
                     filename=str(data.get("filename") or ""),
                     content_b64=str(data.get("content_b64") or ""),
                 )
                 return StudioResponse.make_json(res)
+
+            if verb == "DELETE" and path == "/api/upload-pdf":
+                doc_arg = _q1("doc", "")
+                if not doc_arg and body:
+                    doc_arg = str(self._parse_json_body(body).get("doc") or "")
+                return StudioResponse.make_json(self.delete_uploaded_pdf(doc_arg))
+
+            if verb == "GET" and path == "/api/config/env":
+                return StudioResponse.make_json(self.get_env_config())
+
+            if verb == "POST" and path == "/api/config/env":
+                data = self._parse_json_body(body)
+                return StudioResponse.make_json(self.save_env_config(data))
 
             if verb == "GET" and path == "/api/pdf-page":
                 png_bytes = self.render_pdf_page(
@@ -1746,6 +2392,10 @@ class StudioApp:
             if verb == "GET" and path == "/api/runs":
                 return StudioResponse.make_json(self.list_runs())
 
+            if verb == "POST" and path == "/api/runs/create":
+                data = self._parse_json_body(body)
+                return StudioResponse.make_json(self.create_eval_run(data))
+
             if verb == "POST" and path == "/api/run-demo":
                 return StudioResponse.make_json(self.trigger_demo_run())
 
@@ -1758,6 +2408,19 @@ class StudioApp:
                         status=200,
                         content_type="text/html; charset=utf-8",
                         body=html_rep,
+                    )
+                if tail.endswith("/export.csv"):
+                    run_name = tail[: -len("/export.csv")]
+                    csv_bytes = self.export_run_csv(run_name)
+                    safe_dl = re.sub(r"[^A-Za-z0-9_.-]+", "_", run_name) or "eval"
+                    return StudioResponse(
+                        status=200,
+                        content_type="text/csv; charset=utf-8",
+                        body=csv_bytes,
+                        headers={
+                            "Content-Disposition": f'attachment; filename="{safe_dl}_results.csv"',
+                            "Cache-Control": "no-store",
+                        },
                     )
                 return StudioResponse.make_json(self.get_run(tail))
 
@@ -1810,7 +2473,7 @@ class StudioApp:
             return StudioResponse.make_json(
                 {"error": str(exc), "type": "NotFound"}, status=404
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return StudioResponse.make_json(
                 {"error": f"{type(exc).__name__}: {exc}", "type": "InternalError"}, status=500
             )
@@ -1820,7 +2483,7 @@ def _make_http_handler(studio_app: StudioApp) -> type[BaseHTTPRequestHandler]:
     class _StudioRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             if os.environ.get("RAGDOCTOR_STUDIO_LOG", "").strip() == "1":
                 super().log_message(format, *args)
 
@@ -1840,7 +2503,7 @@ def _make_http_handler(studio_app: StudioApp) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", resp.content_type)
             self.send_header("Content-Length", str(len(resp.body)))
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             self.send_header("Connection", "close")
             for k, v in resp.headers.items():
@@ -1849,16 +2512,19 @@ def _make_http_handler(studio_app: StudioApp) -> type[BaseHTTPRequestHandler]:
             if method != "HEAD" and resp.body:
                 self.wfile.write(resp.body)
 
-        def do_GET(self) -> None:  # noqa: N802
+        def do_GET(self) -> None:
             self._dispatch("GET")
 
-        def do_HEAD(self) -> None:  # noqa: N802
+        def do_HEAD(self) -> None:
             self._dispatch("HEAD")
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             self._dispatch("POST")
 
-        def do_OPTIONS(self) -> None:  # noqa: N802
+        def do_DELETE(self) -> None:
+            self._dispatch("DELETE")
+
+        def do_OPTIONS(self) -> None:
             self._dispatch("OPTIONS")
 
     return _StudioRequestHandler
@@ -1904,10 +2570,10 @@ def run_studio(
     browser_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = f"http://{browser_host}:{actual_port}"
 
-    print(f"\n  ⚡ RAGDoctor Studio v{__version__} 已启动")
-    print(f"  ├─ 交互式工作台 : {url}")
-    print(f"  ├─ 生产问答 API : POST {url}/api/v1/ask")
-    print("  └─ 按 Ctrl+C 安全停止服务\n")
+    print(f"\n  RAGDoctor Studio v{__version__} 已启动")
+    print(f"  ├─ 工作台地址   : {url}")
+    print(f"  ├─ 问答 REST API: POST {url}/api/v1/ask")
+    print("  └─ 按 Ctrl+C 停止服务\n")
 
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
@@ -1922,86 +2588,90 @@ def run_studio(
 
 
 # ======================================================================================
-# 内嵌零外部依赖单页 Web 产品工作台（Linear / Raycast / Langfuse / Vercel AI Playground 风格）
+# 内嵌零外部依赖企业级 Web 工作台（GitHub Primer / Linear / Grafana 工业克制风格）
 # ======================================================================================
 _STUDIO_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN" data-theme="light">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RAGDoctor Studio · 复杂文档 RAG 诊断工作台与投产交付中心</title>
+<title>RAGDoctor Studio - 文档问答对比与批量评测工作台</title>
 <style>
 :root {
-  --bg-app: #f6f8fb;
-  --bg-sidebar: rgba(255, 255, 255, 0.86);
+  --bg-app: #f6f8fa;
+  --bg-sidebar: #ffffff;
   --bg-card: #ffffff;
-  --bg-subtle: #f1f4f9;
-  --bg-elevated: #ffffff;
-  --bg-code: #0f172a;
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
-  --border-subtle: #e2e8f0;
-  --border-strong: #cbd5e1;
-  --accent: #4f46e5;
-  --accent-hover: #4338ca;
-  --accent-soft: rgba(79, 70, 229, 0.09);
-  --accent-border: rgba(79, 70, 229, 0.28);
-  --emerald: #059669;
-  --emerald-soft: rgba(5, 150, 105, 0.10);
-  --amber: #d97706;
-  --amber-soft: rgba(217, 119, 6, 0.11);
-  --rose: #e11d48;
-  --rose-soft: rgba(225, 29, 72, 0.10);
-  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
-  --shadow-md: 0 8px 24px -4px rgba(15, 23, 42, 0.07), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
-  --shadow-lg: 0 20px 44px -10px rgba(15, 23, 42, 0.16);
-  --glow-1: radial-gradient(600px circle at 18% 0%, rgba(99, 102, 241, 0.09), transparent 65%);
-  --glow-2: radial-gradient(520px circle at 88% 8%, rgba(14, 165, 233, 0.08), transparent 65%);
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
+  --bg-subtle: #f6f8fa;
+  --bg-muted: #eff2f5;
+  --bg-code: #0d1117;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --border-primary: #d0d7de;
+  --border-subtle: #e5e7eb;
+  --btn-primary-bg: #111827;
+  --btn-primary-hover: #1f2937;
+  --btn-primary-text: #ffffff;
+  --accent: #0969da;
+  --accent-hover: #0550ae;
+  --accent-soft: #ddf4ff;
+  --accent-border: rgba(9, 105, 218, 0.32);
+  --success: #1a7f37;
+  --success-soft: #dafbe1;
+  --success-border: rgba(26, 127, 55, 0.28);
+  --warn: #9a6700;
+  --warn-soft: #fff8c5;
+  --warn-border: rgba(154, 103, 0, 0.28);
+  --danger: #cf222e;
+  --danger-soft: #ffebe9;
+  --danger-border: rgba(207, 34, 46, 0.28);
+  --shadow-xs: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --shadow-md: 0 8px 24px rgba(16, 24, 40, 0.12);
+  --radius-sm: 6px;
+  --radius-md: 8px;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Mono", Consolas, "Liberation Mono", Menlo, monospace;
+  --font-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
 }
 
 html[data-theme="dark"] {
-  --bg-app: #090b10;
-  --bg-sidebar: rgba(15, 18, 26, 0.88);
-  --bg-card: #111520;
-  --bg-subtle: #181d2c;
-  --bg-elevated: #161b29;
-  --bg-code: #07090e;
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.15);
-  --accent: #6366f1;
-  --accent-hover: #818cf8;
-  --accent-soft: rgba(99, 102, 241, 0.15);
-  --accent-border: rgba(99, 102, 241, 0.38);
-  --emerald: #10b981;
-  --emerald-soft: rgba(16, 185, 129, 0.15);
-  --amber: #f59e0b;
-  --amber-soft: rgba(245, 158, 11, 0.15);
-  --rose: #fb7185;
-  --rose-soft: rgba(251, 113, 133, 0.15);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-md: 0 10px 28px -6px rgba(0, 0, 0, 0.55);
-  --shadow-lg: 0 24px 52px -10px rgba(0, 0, 0, 0.75);
-  --glow-1: radial-gradient(640px circle at 20% 0%, rgba(99, 102, 241, 0.13), transparent 65%);
-  --glow-2: radial-gradient(540px circle at 85% 6%, rgba(16, 185, 129, 0.08), transparent 65%);
+  --bg-app: #0d1117;
+  --bg-sidebar: #161b22;
+  --bg-card: #161b22;
+  --bg-subtle: #0d1117;
+  --bg-muted: #21262d;
+  --bg-code: #010409;
+  --text-primary: #e6edf3;
+  --text-secondary: #8b949e;
+  --text-muted: #6e7681;
+  --border-primary: #30363d;
+  --border-subtle: #21262d;
+  --btn-primary-bg: #1f6feb;
+  --btn-primary-hover: #388bfd;
+  --btn-primary-text: #ffffff;
+  --accent: #2f81f7;
+  --accent-hover: #58a6ff;
+  --accent-soft: rgba(47, 129, 247, 0.14);
+  --accent-border: rgba(47, 129, 247, 0.40);
+  --success: #3fb950;
+  --success-soft: rgba(63, 185, 80, 0.15);
+  --success-border: rgba(63, 185, 80, 0.35);
+  --warn: #d29922;
+  --warn-soft: rgba(210, 153, 34, 0.15);
+  --warn-border: rgba(210, 153, 34, 0.35);
+  --danger: #f85149;
+  --danger-soft: rgba(248, 81, 73, 0.15);
+  --danger-border: rgba(248, 81, 73, 0.35);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 12px 28px rgba(0, 0, 0, 0.55);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
   font-family: var(--font-sans);
   background-color: var(--bg-app);
-  background-image: var(--glow-1), var(--glow-2);
-  background-attachment: fixed;
   color: var(--text-primary);
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 1.5;
   min-height: 100vh;
   display: flex;
   -webkit-font-smoothing: antialiased;
@@ -2011,16 +2681,15 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* 左侧精致工作台导航 */
+/* 左侧固定工程导航栏 */
 .sidebar {
-  width: 252px;
+  width: 216px;
   flex-shrink: 0;
   background: var(--bg-sidebar);
-  backdrop-filter: blur(18px);
-  border-right: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--border-primary);
   display: flex;
   flex-direction: column;
-  padding: 20px 14px;
+  padding: 12px 10px;
   position: sticky;
   top: 0;
   height: 100vh;
@@ -2029,59 +2698,43 @@ body {
 .brand {
   display: flex;
   align-items: center;
-  gap: 11px;
-  padding: 4px 10px 18px;
+  gap: 9px;
+  padding: 4px 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  margin-bottom: 16px;
+  margin-bottom: 10px;
 }
-.brand-logo {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #4f46e5 0%, #0ea5e9 100%);
+.brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #fff;
-  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.32);
   flex-shrink: 0;
 }
 .brand-title {
-  font-weight: 700;
-  font-size: 15.5px;
-  letter-spacing: -0.02em;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.badge-studio {
-  font-size: 10px;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 99px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border: 1px solid var(--accent-border);
-  letter-spacing: 0.04em;
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
 }
 .brand-sub {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-muted);
-  margin-top: 1px;
 }
 
 .nav-section-label {
   font-size: 11px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
   color: var(--text-muted);
-  padding: 6px 10px;
+  padding: 4px 8px 6px;
 }
 .nav-list {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   flex: 1;
 }
 .nav-btn {
@@ -2092,12 +2745,12 @@ body {
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
-  padding: 9px 11px;
+  padding: 7px 9px;
   border-radius: var(--radius-sm);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.12s, color 0.12s;
   text-align: left;
   font-family: inherit;
 }
@@ -2106,21 +2759,27 @@ body {
   color: var(--text-primary);
 }
 .nav-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-color: var(--accent-border);
+  background: var(--bg-muted);
+  color: var(--text-primary);
+  border-color: var(--border-subtle);
   font-weight: 600;
 }
 .nav-btn-left {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
+}
+.nav-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: currentColor;
 }
 .kbd-hint {
   font-family: var(--font-mono);
-  font-size: 10.5px;
-  padding: 1px 5px;
-  border-radius: 5px;
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 4px;
   background: var(--bg-subtle);
   color: var(--text-muted);
   border: 1px solid var(--border-subtle);
@@ -2128,219 +2787,285 @@ body {
 
 .sidebar-footer {
   border-top: 1px solid var(--border-subtle);
-  padding-top: 14px;
+  padding-top: 10px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
 .api-mini-card {
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  padding: 9px 11px;
-  font-size: 11.5px;
+  padding: 7px 9px;
+  font-size: 11px;
 }
 .api-mini-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-bottom: 4px;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-weight: 600;
+  margin-bottom: 2px;
 }
-.dot-live {
+.status-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--emerald);
   display: inline-block;
-  box-shadow: 0 0 0 3px var(--emerald-soft);
+  flex-shrink: 0;
 }
+.dot-ok { background: var(--success); }
+.dot-warn { background: var(--warn); }
+.dot-err { background: var(--danger); }
+
 .theme-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  padding: 8px 12px;
+  gap: 6px;
+  padding: 6px 10px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-primary);
   background: var(--bg-card);
   color: var(--text-secondary);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
-  transition: all 0.15s;
   font-family: inherit;
 }
 .theme-btn:hover {
-  border-color: var(--border-strong);
+  background: var(--bg-subtle);
   color: var(--text-primary);
 }
 
-/* 主视图画布 */
-.main-stage {
+/* 右侧工作区外框与 48px 紧凑工具顶栏 */
+.workspace-shell {
   flex: 1;
   min-width: 0;
-  padding: 26px 32px 56px;
-  max-width: 1520px;
-  margin: 0 auto;
-}
-.view-panel { display: none; animation: fadeIn 0.18s ease; }
-.view-panel.active { display: block; }
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
-
-.page-header {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 20px;
-  flex-wrap: wrap;
+  flex-direction: column;
 }
-.page-title {
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: -0.025em;
+.topbar {
+  height: 48px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border-primary);
+  padding: 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.topbar-left {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
 }
-.page-subtitle {
-  font-size: 13.5px;
-  color: var(--text-secondary);
-  margin-top: 4px;
-}
-
-/* 通用卡片与按钮组件 */
-.card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-sm);
-  padding: 18px 20px;
-  margin-bottom: 16px;
-}
-.card-title {
+.topbar-title {
   font-size: 14px;
   font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.sub-code {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  white-space: nowrap;
+}
+.topbar-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-primary);
+}
+.topbar-corpus {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.env-status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-primary);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+}
+.env-status-btn:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.env-link-txt {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.main-stage {
+  flex: 1;
+  padding: 14px 20px 40px;
+  max-width: 1560px;
+  width: 100%;
+  margin: 0 auto;
+}
+.view-panel { display: none; }
+.view-panel.active { display: block; }
+
+/* 通用工业级面板与按钮 */
+.card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 12px;
+  gap: 8px;
+  margin-bottom: 10px;
 }
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  padding: 8px 15px;
+  gap: 6px;
+  padding: 6px 12px;
   border-radius: var(--radius-sm);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 500;
   cursor: pointer;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-primary);
   background: var(--bg-card);
   color: var(--text-primary);
-  transition: all 0.15s;
+  transition: background-color 0.12s, border-color 0.12s;
   font-family: inherit;
   text-decoration: none;
+  white-space: nowrap;
 }
 .btn:hover:not(:disabled) {
-  border-color: var(--border-strong);
   background: var(--bg-subtle);
 }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .btn-primary {
-  background: var(--accent);
-  color: #ffffff;
-  border-color: var(--accent);
-  box-shadow: 0 2px 8px rgba(79, 70, 229, 0.28);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  border-color: var(--btn-primary-bg);
+  font-weight: 600;
 }
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: var(--btn-primary-hover);
+  border-color: var(--btn-primary-hover);
 }
-.btn-sm { padding: 5px 10px; font-size: 12px; }
+.btn-sm { padding: 4px 9px; font-size: 12px; }
+.btn-danger-ghost {
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+.btn-danger-ghost:hover:not(:disabled) {
+  background: var(--danger-soft);
+}
 
-/* 顶部竞技场配置栏 */
+/* 表单与工具条 */
 .arena-toolbar {
   display: grid;
-  grid-template-columns: 1.2fr auto 1.5fr;
-  gap: 16px;
+  grid-template-columns: minmax(240px, 1.25fr) auto minmax(280px, 1.5fr);
+  gap: 12px;
   align-items: end;
 }
-@media (max-width: 1120px) {
+@media (max-width: 1100px) {
   .arena-toolbar { grid-template-columns: 1fr; }
 }
 .field-label {
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-secondary);
-  margin-bottom: 6px;
+  margin-bottom: 5px;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
 .select-input, .text-input {
   width: 100%;
-  padding: 8px 11px;
+  padding: 6px 9px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  border: 1px solid var(--border-primary);
+  background: var(--bg-card);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: 12.5px;
   font-family: inherit;
   outline: none;
-  transition: border-color 0.15s;
 }
 .select-input:focus, .text-input:focus, .question-box:focus {
   border-color: var(--accent);
-  background: var(--bg-card);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .seg-group {
   display: inline-flex;
   background: var(--bg-subtle);
-  padding: 3px;
+  padding: 2px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-primary);
 }
 .seg-btn {
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  padding: 6px 12px;
-  border-radius: 6px;
-  font-size: 12.5px;
-  font-weight: 600;
+  padding: 4px 11px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   font-family: inherit;
-  transition: all 0.14s;
 }
 .seg-btn.active {
   background: var(--bg-card);
-  color: var(--accent);
-  box-shadow: var(--shadow-sm);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
 }
 
 .pipe-check-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
+  gap: 6px;
 }
 .pipe-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
+  gap: 5px;
+  padding: 5px 9px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-primary);
   background: var(--bg-subtle);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   user-select: none;
-  transition: all 0.14s;
 }
 .pipe-chip input { accent-color: var(--accent); cursor: pointer; }
 .pipe-chip.checked {
@@ -2350,99 +3075,125 @@ body {
   font-weight: 600;
 }
 
-/* PDF 拖拽上传区与文档列表 */
-.upload-zone {
-  margin-top: 12px;
-  border: 1.5px dashed var(--border-strong);
-  border-radius: var(--radius-md);
-  padding: 14px 18px;
+/* 上传抽屉与挂载本地目录抽屉 */
+.drawer-zone {
+  margin-top: 10px;
+  border: 1px dashed var(--border-primary);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
   background: var(--bg-subtle);
   display: none;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  transition: all 0.15s;
+  flex-wrap: wrap;
 }
-.upload-zone.open { display: flex; }
-.upload-zone.dragover {
+.drawer-zone.open { display: flex; }
+.drawer-zone.dragover {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+
 .corpus-docs-strip {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 11px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--border-subtle);
+  align-items: center;
+  gap: 5px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.doc-item-wrap {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+.doc-item-wrap:hover {
+  border-color: var(--border-primary);
 }
 .doc-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   font-size: 11.5px;
-  padding: 3px 9px;
-  border-radius: 99px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-subtle);
+  padding: 2px 7px;
+  border: none;
+  background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: all 0.14s;
+  font-family: inherit;
 }
 .doc-pill:hover {
-  border-color: var(--accent);
   color: var(--accent);
 }
+.doc-del-btn {
+  border: none;
+  border-left: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-muted);
+  padding: 2px 6px;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.doc-del-btn:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
 
-/* 五大经典考题胶囊 */
+/* 示例问题按钮条 */
 .preset-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 12px;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
 }
 .preset-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 12px;
-  border-radius: 99px;
-  border: 1px solid var(--border-subtle);
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-primary);
   background: var(--bg-subtle);
-  color: var(--text-primary);
-  font-size: 12.5px;
+  color: var(--text-secondary);
+  font-size: 12px;
   cursor: pointer;
-  transition: all 0.15s;
   font-family: inherit;
 }
 .preset-pill:hover {
   border-color: var(--accent);
-  background: var(--accent-soft);
+  color: var(--text-primary);
 }
 .preset-pill.active {
-  border-color: var(--accent);
+  border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
 }
 .domain-tag {
   font-size: 10.5px;
-  font-weight: 700;
-  padding: 1px 6px;
-  border-radius: 99px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: 4px;
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
 }
 
 .question-box {
   width: 100%;
-  min-height: 76px;
-  padding: 11px 13px;
+  min-height: 56px;
+  padding: 8px 10px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  border: 1px solid var(--border-primary);
+  background: var(--bg-card);
   color: var(--text-primary);
-  font-size: 14px;
+  font-size: 13.5px;
   font-family: inherit;
   resize: vertical;
   outline: none;
@@ -2451,44 +3202,50 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-top: 11px;
+  gap: 10px;
+  margin-top: 8px;
   flex-wrap: wrap;
 }
 .insight-banner {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--text-secondary);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  padding: 8px 12px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent);
+  padding: 6px 10px;
   border-radius: var(--radius-sm);
-  margin-top: 10px;
+  margin-top: 8px;
   display: none;
 }
 .insight-banner.show { display: block; }
 
-/* 并排竞技结果卡片网格 */
+/* 问答对比结果卡片网格（标准屏 2x2 对称排布，超宽屏 4 列，窄屏单列） */
 .arena-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
   align-items: stretch;
+}
+@media (min-width: 1840px) {
+  .arena-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 960px) {
+  .arena-grid { grid-template-columns: 1fr; }
 }
 .pipe-result-card {
   background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-primary);
   border-radius: var(--radius-md);
-  box-shadow: var(--shadow-md);
+  box-shadow: var(--shadow-xs);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: transform 0.16s ease, border-color 0.16s ease;
 }
 .pipe-result-card.highlight-correct {
-  border-color: rgba(16, 185, 129, 0.45);
+  border-color: var(--success-border);
 }
 .pipe-card-head {
-  padding: 13px 16px;
+  padding: 9px 12px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
@@ -2499,23 +3256,24 @@ body {
 .pipe-name-wrap {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-weight: 700;
-  font-size: 14px;
+  gap: 6px;
+  font-weight: 600;
+  font-size: 13px;
 }
 .status-pill {
   font-size: 11px;
-  font-weight: 700;
-  padding: 2px 8px;
-  border-radius: 99px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 4px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  border: 1px solid transparent;
 }
-.st-ok { background: var(--emerald-soft); color: var(--emerald); }
-.st-warn { background: var(--amber-soft); color: var(--amber); }
-.st-err { background: var(--rose-soft); color: var(--rose); }
-.st-muted { background: var(--bg-card); color: var(--text-muted); border: 1px solid var(--border-subtle); }
+.st-ok { background: var(--success-soft); color: var(--success); border-color: var(--success-border); }
+.st-warn { background: var(--warn-soft); color: var(--warn); border-color: var(--warn-border); }
+.st-err { background: var(--danger-soft); color: var(--danger); border-color: var(--danger-border); }
+.st-muted { background: var(--bg-subtle); color: var(--text-muted); border-color: var(--border-subtle); }
 
 .pipe-kpi-strip {
   display: grid;
@@ -2524,17 +3282,17 @@ body {
   background: var(--bg-card);
 }
 .pipe-kpi-cell {
-  padding: 8px 12px;
+  padding: 6px 10px;
   border-right: 1px solid var(--border-subtle);
 }
 .pipe-kpi-cell:last-child { border-right: none; }
 .kpi-lbl { font-size: 10.5px; color: var(--text-muted); }
-.kpi-val { font-size: 13px; font-weight: 700; margin-top: 1px; }
+.kpi-val { font-size: 12.5px; font-weight: 600; margin-top: 1px; }
 
 .pipe-answer-body {
-  padding: 15px 16px;
-  font-size: 13.8px;
-  line-height: 1.65;
+  padding: 11px 12px;
+  font-size: 13px;
+  line-height: 1.6;
   flex: 1;
   white-space: pre-wrap;
   word-break: break-word;
@@ -2542,26 +3300,26 @@ body {
 .cite-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 1px 8px;
+  gap: 3px;
+  padding: 0 6px;
   margin: 0 2px;
-  border-radius: 99px;
+  border-radius: 4px;
   background: var(--accent-soft);
   border: 1px solid var(--accent-border);
   color: var(--accent);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
-  transition: all 0.14s;
+  font-family: inherit;
 }
 .cite-chip:hover {
   background: var(--accent);
-  color: #fff;
+  color: #ffffff;
 }
 
-/* 真实 PDF 页面缩略图胶片横条 */
+/* PDF 缩略图横条 */
 .thumb-section {
-  padding: 11px 16px 13px;
+  padding: 9px 12px 10px;
   border-top: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
 }
@@ -2569,45 +3327,42 @@ body {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-secondary);
-  margin-bottom: 8px;
+  margin-bottom: 6px;
   display: flex;
   justify-content: space-between;
 }
 .thumb-strip {
   display: flex;
-  gap: 9px;
+  gap: 8px;
   overflow-x: auto;
-  padding-bottom: 4px;
+  padding-bottom: 3px;
 }
 .thumb-item {
-  flex: 0 0 92px;
-  border-radius: 7px;
-  border: 1.5px solid var(--border-subtle);
+  flex: 0 0 84px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-primary);
   background: var(--bg-card);
   overflow: hidden;
   cursor: zoom-in;
   position: relative;
-  transition: transform 0.15s, border-color 0.15s;
 }
 .thumb-item:hover {
-  transform: translateY(-2px);
   border-color: var(--accent);
 }
 .thumb-item.gold-hit {
-  border-color: var(--emerald);
-  box-shadow: 0 0 0 2px var(--emerald-soft);
+  border-color: var(--success);
 }
 .thumb-item img {
   width: 100%;
-  height: 118px;
+  height: 106px;
   object-fit: cover;
   object-position: top center;
   display: block;
-  background: #e2e8f0;
+  background: var(--bg-muted);
 }
 .thumb-cap {
   font-size: 10px;
-  padding: 3px 5px;
+  padding: 2px 5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2616,132 +3371,141 @@ body {
 }
 .gold-ribbon {
   position: absolute;
-  top: 4px;
-  right: 4px;
-  background: var(--emerald);
-  color: #fff;
-  font-size: 9.5px;
-  font-weight: 700;
-  padding: 1px 5px;
-  border-radius: 4px;
+  top: 3px;
+  right: 3px;
+  background: var(--success);
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 600;
+  padding: 0 4px;
+  border-radius: 3px;
 }
 
 .snippets-details {
   border-top: 1px solid var(--border-subtle);
-  padding: 8px 16px;
-  font-size: 12px;
+  padding: 7px 12px;
+  font-size: 11.5px;
   background: var(--bg-card);
 }
 .snippets-details summary {
   cursor: pointer;
   color: var(--text-muted);
-  font-weight: 600;
+  font-weight: 500;
   user-select: none;
 }
 .snippet-box {
-  margin-top: 7px;
-  padding: 7px 9px;
-  border-radius: 6px;
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
   background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
   font-size: 11.5px;
   color: var(--text-secondary);
   line-height: 1.5;
 }
 
-/* 骨架屏加载动画 */
 .skeleton {
-  background: linear-gradient(90deg, var(--bg-subtle) 25%, var(--border-subtle) 50%, var(--bg-subtle) 75%);
+  background: linear-gradient(90deg, var(--bg-subtle) 25%, var(--bg-muted) 50%, var(--bg-subtle) 75%);
   background-size: 200% 100%;
-  animation: shimmer 1.3s infinite;
-  border-radius: 6px;
+  animation: shimmer 1.2s infinite;
+  border-radius: 4px;
 }
 @keyframes shimmer {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
 
-/* 表格与统计比较组件 */
+/* 批量评测双栏与数据表 */
+.eval-top-grid {
+  display: grid;
+  grid-template-columns: 440px 1fr;
+  gap: 12px;
+  align-items: start;
+}
+@media (max-width: 1120px) {
+  .eval-top-grid { grid-template-columns: 1fr; }
+}
 .data-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .data-table th, .data-table td {
-  padding: 10px 12px;
+  padding: 8px 10px;
   border-bottom: 1px solid var(--border-subtle);
   text-align: left;
+  vertical-align: top;
 }
 .data-table th {
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
   background: var(--bg-subtle);
 }
 .data-table tr:last-child td { border-bottom: none; }
 
-/* TCO 测算滑块与横向对比条 */
+/* 成本测算与 API 代码区 */
 .tco-layout {
   display: grid;
-  grid-template-columns: 370px 1fr;
-  gap: 18px;
+  grid-template-columns: 350px 1fr;
+  gap: 12px;
   align-items: start;
 }
 @media (max-width: 1080px) {
   .tco-layout { grid-template-columns: 1fr; }
 }
-.slider-group { margin-bottom: 14px; }
+.slider-group { margin-bottom: 11px; }
 .slider-group input[type="range"] {
   width: 100%;
   accent-color: var(--accent);
   cursor: pointer;
 }
 .tco-bar-row {
-  padding: 13px 15px;
+  padding: 10px 12px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-primary);
   background: var(--bg-subtle);
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 .tco-bar-row.recommended {
-  border-color: var(--emerald);
-  background: var(--emerald-soft);
+  border-color: var(--success);
+  background: var(--bg-card);
 }
 .tco-track {
-  height: 11px;
-  background: var(--bg-card);
-  border-radius: 99px;
+  height: 8px;
+  background: var(--bg-muted);
+  border-radius: 4px;
   overflow: hidden;
-  margin: 8px 0 6px;
-  border: 1px solid var(--border-subtle);
+  margin: 7px 0 5px;
 }
 .tco-fill {
   height: 100%;
-  border-radius: 99px;
-  background: linear-gradient(90deg, #4f46e5, #0ea5e9);
-  transition: width 0.25s ease;
+  border-radius: 4px;
+  background: var(--accent);
+  transition: width 0.2s ease;
 }
 .tco-bar-row.recommended .tco-fill {
-  background: linear-gradient(90deg, #059669, #10b981);
+  background: var(--success);
 }
 
 .code-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
 }
 .code-card {
   background: var(--bg-code);
-  color: #e2e8f0;
+  color: #e6edf3;
   border-radius: var(--radius-md);
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--border-primary);
   display: flex;
   flex-direction: column;
 }
 .code-head {
-  padding: 9px 13px;
-  background: rgba(255, 255, 255, 0.05);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 7px 11px;
+  background: rgba(255, 255, 255, 0.04);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2749,50 +3513,61 @@ body {
   font-weight: 600;
 }
 .code-pre {
-  padding: 13px;
+  padding: 11px;
   font-family: var(--font-mono);
-  font-size: 11.8px;
-  line-height: 1.55;
+  font-size: 11.5px;
+  line-height: 1.5;
   overflow-x: auto;
-  max-height: 290px;
+  max-height: 270px;
   white-space: pre;
 }
 
-/* Doctor 网格 */
+/* 设置与环境表单 */
+.env-key-row {
+  display: grid;
+  grid-template-columns: 240px 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.env-key-row:last-child { border-bottom: none; }
+@media (max-width: 900px) {
+  .env-key-row { grid-template-columns: 1fr; }
+}
 .doctor-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
 }
 .doc-check-card {
   background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-primary);
   border-radius: var(--radius-sm);
-  padding: 13px 15px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
-/* 高清 PDF 原页对照灯箱 Modal */
+/* PDF 原页核验弹窗 */
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(9, 11, 16, 0.76);
-  backdrop-filter: blur(6px);
+  background: rgba(13, 17, 23, 0.72);
   z-index: 100;
   display: none;
   align-items: center;
   justify-content: center;
-  padding: 22px;
+  padding: 20px;
 }
 .modal-backdrop.open { display: flex; }
 .modal-dialog {
   background: var(--bg-card);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg);
-  max-width: 1060px;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  max-width: 1040px;
   width: 100%;
   max-height: 92vh;
   display: flex;
@@ -2800,19 +3575,19 @@ body {
   overflow: hidden;
 }
 .modal-header {
-  padding: 13px 18px;
-  border-bottom: 1px solid var(--border-subtle);
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-primary);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   background: var(--bg-subtle);
 }
 .modal-body {
   flex: 1;
   overflow: auto;
-  padding: 18px;
-  background: #1e293b;
+  padding: 16px;
+  background: #1f242c;
   display: flex;
   justify-content: center;
   align-items: flex-start;
@@ -2820,41 +3595,41 @@ body {
 .modal-body img {
   max-width: 100%;
   height: auto;
-  border-radius: 6px;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
-  transition: max-width 0.2s ease;
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  transition: max-width 0.18s ease;
 }
 .modal-body img.zoomed {
   max-width: 148%;
 }
 .modal-footer {
-  padding: 10px 18px;
-  border-top: 1px solid var(--border-subtle);
-  font-size: 12.5px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--border-primary);
+  font-size: 12px;
   color: var(--text-secondary);
   background: var(--bg-card);
   display: flex;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
 }
 
 .toast {
   position: fixed;
-  bottom: 22px;
-  right: 24px;
-  padding: 10px 16px;
+  bottom: 18px;
+  right: 20px;
+  padding: 8px 14px;
   border-radius: var(--radius-sm);
   background: var(--text-primary);
   color: var(--bg-card);
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 500;
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-md);
   z-index: 200;
   opacity: 0;
-  transform: translateY(10px);
+  transform: translateY(8px);
   pointer-events: none;
-  transition: all 0.2s ease;
+  transition: opacity 0.16s ease, transform 0.16s ease;
 }
 .toast.show { opacity: 1; transform: translateY(0); }
 </style>
@@ -2863,35 +3638,61 @@ body {
 
 <aside class="sidebar">
   <div class="brand">
-    <div class="brand-logo" aria-hidden="true">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <div class="brand-mark" aria-hidden="true">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
         <polyline points="14 2 14 8 20 8"/>
-        <path d="M9 15l2 2 4-4"/>
+        <line x1="9" y1="13" x2="15" y2="13"/>
+        <line x1="9" y1="17" x2="13" y2="17"/>
       </svg>
     </div>
     <div>
-      <div class="brand-title">RAGDoctor <span class="badge-studio">STUDIO</span></div>
-      <div class="brand-sub mono">v__RAGDOCTOR_VERSION__ · 本地工作台</div>
+      <div class="brand-title">RAGDoctor Studio</div>
+      <div class="brand-sub mono">v__RAGDOCTOR_VERSION__</div>
     </div>
   </div>
 
-  <div class="nav-section-label">产品诊断与交付</div>
+  <div class="nav-section-label">工作区视图</div>
   <nav class="nav-list">
     <button class="nav-btn active" data-view="arena" onclick="switchView('arena')">
-      <span class="nav-btn-left">⚡ 多管线实时竞技场</span>
+      <span class="nav-btn-left">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="7" height="18" rx="1"/>
+          <rect x="14" y="3" width="7" height="18" rx="1"/>
+        </svg>
+        <span>问答对比</span>
+      </span>
       <span class="kbd-hint">1</span>
     </button>
     <button class="nav-btn" data-view="experiments" onclick="switchView('experiments')">
-      <span class="nav-btn-left">📊 实验与统计回归</span>
+      <span class="nav-btn-left">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9 11l3 3L22 4"/>
+          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>
+        </svg>
+        <span>批量评测</span>
+      </span>
       <span class="kbd-hint">2</span>
     </button>
     <button class="nav-btn" data-view="tco" onclick="switchView('tco')">
-      <span class="nav-btn-left">🚀 投产 TCO 与 API</span>
+      <span class="nav-btn-left">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="18" y1="20" x2="18" y2="10"/>
+          <line x1="12" y1="20" x2="12" y2="4"/>
+          <line x1="6" y1="20" x2="6" y2="14"/>
+        </svg>
+        <span>成本与接口</span>
+      </span>
       <span class="kbd-hint">3</span>
     </button>
     <button class="nav-btn" data-view="doctor" onclick="switchView('doctor')">
-      <span class="nav-btn-left">🩺 系统就绪自检</span>
+      <span class="nav-btn-left">
+        <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        <span>设置与环境</span>
+      </span>
       <span class="kbd-hint">4</span>
     </button>
   </nav>
@@ -2899,291 +3700,380 @@ body {
   <div class="sidebar-footer">
     <div class="api-mini-card">
       <div class="api-mini-row">
-        <span style="font-weight:600;"><span class="dot-live"></span> 生产微服务已就绪</span>
+        <span class="status-dot dot-ok"></span>
+        <span>问答接口在线</span>
       </div>
-      <div class="mono" style="color:var(--text-muted);font-size:11px;">POST /api/v1/ask</div>
+      <div class="mono" style="color:var(--text-muted);">POST /api/v1/ask</div>
     </div>
     <button class="theme-btn" id="themeToggleBtn" onclick="toggleTheme()">
-      <span id="themeIcon">🌙</span> <span id="themeLabel">切换深色模式</span>
+      <span id="themeLabel">切换深色外观</span>
     </button>
   </div>
 </aside>
 
-<main class="main-stage">
-
-  <!-- ==================== 视图 1：多管线实时竞技场 ==================== -->
-  <section id="view-arena" class="view-panel active">
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">⚡ 多管线实时竞技场 <span class="status-pill st-ok mono" style="font-size:11.5px;">Pipeline Arena</span></h1>
-        <p class="page-subtitle">同一份复杂 PDF 语料、同一道业务提问，并排实测 P1 纯文本 / P2 结构化重排 / P3 多模态视觉 / P4 自适应路由的答案、引用页原图与人民币单问成本。</p>
-      </div>
-      <div style="display:flex;gap:8px;">
-        <button class="btn" onclick="toggleUploadZone()">📄 拖拽 / 上传自有 PDF</button>
-      </div>
+<div class="workspace-shell">
+  <!-- 48px 紧凑顶部工具栏 -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <span class="topbar-title" id="topbarTitle">问答对比</span>
+      <span class="sub-code mono" id="topbarSub">Pipeline Arena</span>
+      <span class="topbar-divider"></span>
+      <span class="topbar-corpus" id="topbarCorpusSummary">当前语料：加载中...</span>
     </div>
+    <div class="topbar-right">
+      <button class="btn btn-sm" onclick="openCorpusAction('upload')">上传 PDF</button>
+      <button class="btn btn-sm" onclick="openCorpusAction('mount')">挂载本地目录</button>
+      <button class="env-status-btn" id="topbarEnvBtn" onclick="jumpToKeyConfig()" title="点击配置云端大模型 API 密钥">
+        <span class="status-dot dot-warn" id="topbarEnvDot"></span>
+        <span id="topbarEnvText">检查密钥状态...</span>
+        <span class="env-link-txt">配置密钥</span>
+      </button>
+    </div>
+  </header>
 
-    <div class="card">
-      <div class="arena-toolbar">
-        <div>
-          <div class="field-label">
-            <span>目标 PDF 语料库</span>
-            <span id="corpusStatText" class="mono" style="color:var(--text-muted);">加载中...</span>
+  <main class="main-stage">
+
+    <!-- ==================== 视图 1：问答对比 (Pipeline Arena) ==================== -->
+    <section id="view-arena" class="view-panel active">
+      <div class="card">
+        <div class="arena-toolbar">
+          <div>
+            <div class="field-label">
+              <span>目标文档库</span>
+              <span style="display:inline-flex;align-items:center;gap:8px;">
+                <span id="corpusStatText" class="mono" style="color:var(--text-muted);font-weight:400;"></span>
+                <button id="unmountCorpusBtn" class="btn btn-sm btn-danger-ghost" style="display:none;padding:1px 6px;font-size:11px;" onclick="unmountActiveCorpus()">移除挂载</button>
+              </span>
+            </div>
+            <select id="corpusSelect" class="select-input" onchange="onCorpusChange()"></select>
           </div>
-          <select id="corpusSelect" class="select-input" onchange="onCorpusChange()"></select>
-        </div>
 
-        <div>
-          <div class="field-label"><span>推理引擎模式</span></div>
-          <div class="seg-group">
-            <button class="seg-btn active" id="modeOfflineBtn" onclick="setEngineMode('offline')">🟢 零 Key 离线真检</button>
-            <button class="seg-btn" id="modeLiveBtn" onclick="setEngineMode('live')">☁️ 云端真机 API</button>
+          <div>
+            <div class="field-label"><span>推理模式</span></div>
+            <div class="seg-group">
+              <button class="seg-btn active" id="modeOfflineBtn" onclick="setEngineMode('offline')">离线引擎</button>
+              <button class="seg-btn" id="modeLiveBtn" onclick="setEngineMode('live')">云端 API</button>
+            </div>
+          </div>
+
+          <div>
+            <div class="field-label"><span>对比管线（多选）</span></div>
+            <div class="pipe-check-row" id="pipelineCheckGroup">
+              <label class="pipe-chip checked"><input type="checkbox" value="baseline" checked onchange="syncPipeChips()"> P1 baseline</label>
+              <label class="pipe-chip checked"><input type="checkbox" value="strong" checked onchange="syncPipeChips()"> P2 strong</label>
+              <label class="pipe-chip checked"><input type="checkbox" value="visual" checked onchange="syncPipeChips()"> P3 visual</label>
+              <label class="pipe-chip checked"><input type="checkbox" value="smart" checked onchange="syncPipeChips()"> P4 smart</label>
+            </div>
           </div>
         </div>
 
-        <div>
-          <div class="field-label"><span>同台竞技管线（点击多选）</span></div>
-          <div class="pipe-check-row" id="pipelineCheckGroup">
-            <label class="pipe-chip checked"><input type="checkbox" value="baseline" checked onchange="syncPipeChips()"> P1 · baseline</label>
-            <label class="pipe-chip checked"><input type="checkbox" value="strong" checked onchange="syncPipeChips()"> P2 · strong</label>
-            <label class="pipe-chip checked"><input type="checkbox" value="visual" checked onchange="syncPipeChips()"> P3 · visual</label>
-            <label class="pipe-chip checked"><input type="checkbox" value="smart" checked onchange="syncPipeChips()"> P4 · smart</label>
+        <!-- 多文件上传抽屉 -->
+        <div id="uploadZone" class="drawer-zone"
+             ondragover="handleDragOver(event)" ondragleave="handleDragLeave(event)" ondrop="handlePdfDrop(event)">
+          <div>
+            <div style="font-weight:600;font-size:12.5px;">拖入一份或多份 PDF 文件，或点击右侧选择文件（单文件上限 30MB）</div>
+            <div id="uploadProgressText" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">自动校验 %PDF- 文件头并保存至 runs/studio_uploads/，支持批量选入与随时删除。</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <input type="file" id="pdfFileInput" accept=".pdf,application/pdf" multiple style="display:none" onchange="handleFileSelect(event)">
+            <button class="btn btn-primary btn-sm" onclick="document.getElementById('pdfFileInput').click()">选择 PDF 文件</button>
+            <button class="btn btn-sm" onclick="toggleUploadZone(false)">收起</button>
+          </div>
+        </div>
+
+        <!-- 挂载本地文件夹抽屉 -->
+        <div id="mountZone" class="drawer-zone">
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;flex:1;">
+            <input id="mountPathInput" class="text-input mono" style="max-width:380px;" placeholder="本地 PDF 文件夹路径，例如 D:/2025采购合同">
+            <input id="mountLabelInput" class="text-input" style="max-width:200px;" placeholder="显示名称（可选，如 2025采购合同）">
+            <button id="mountSubmitBtn" class="btn btn-primary btn-sm" onclick="submitMountCorpus()">确认挂载</button>
+            <button class="btn btn-sm" onclick="toggleMountZone(false)">收起</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);">直接读取本地目录中的 PDF 建立索引，不复制原文件。</div>
+        </div>
+
+        <div id="corpusDocsStrip" class="corpus-docs-strip"></div>
+      </div>
+
+      <div class="card">
+        <div class="preset-row">
+          <span style="font-size:11.5px;font-weight:600;color:var(--text-secondary);">示例问题：</span>
+          <div id="presetCapsules" style="display:flex;flex-wrap:wrap;gap:6px;flex:1;"></div>
+          <span style="font-size:11px;color:var(--text-muted);">Ctrl + Enter 运行对比</span>
+        </div>
+
+        <textarea id="arenaQuestion" class="question-box" placeholder="输入针对当前文档库的问题，例如：远航精密 2025 年度真空传输平台营业收入与毛利率各是多少？"></textarea>
+
+        <div id="presetInsightBanner" class="insight-banner"></div>
+
+        <div class="arena-meta-bar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;">
+            <input id="arenaRefAnswer" class="text-input" style="max-width:340px;font-size:12px;" placeholder="可选：参考答案（用于自动核对关键数值）">
+            <span id="goldEvidenceBadge" style="font-size:12px;color:var(--text-muted);"></span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button id="copyArenaMdBtn" class="btn" style="display:none;" onclick="copyArenaMarkdown()">复制对比结果 Markdown</button>
+            <button id="runArenaBtn" class="btn btn-primary" style="padding:7px 18px;" onclick="runArena()">运行对比</button>
           </div>
         </div>
       </div>
 
-      <div id="uploadZone" class="upload-zone"
-           ondragover="handleDragOver(event)" ondragleave="handleDragLeave(event)" ondrop="handlePdfDrop(event)">
-        <div>
-          <div style="font-weight:600;font-size:13.5px;">将本地 .pdf 文件拖拽到此处，或点击右侧按钮选择文件（上限 30MB）</div>
-          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">服务端自动校验 <code>%PDF-</code> 文件头魔数与安全文件名，写入 <code>runs/studio_uploads/</code> 并自动刷新内存索引。</div>
+      <div id="arenaResultsGrid" class="arena-grid"></div>
+    </section>
+
+    <!-- ==================== 视图 2：批量评测 ==================== -->
+    <section id="view-experiments" class="view-panel">
+      <div class="eval-top-grid">
+        <!-- 左栏：新建自定义评测任务 -->
+        <div class="card">
+          <div class="card-title">
+            <span>新建评测任务</span>
+            <span class="sub-code mono">POST /api/runs/create</span>
+          </div>
+
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+            <div>
+              <div class="field-label"><span>目标文档库</span></div>
+              <select id="evalCorpusSelect" class="select-input" onchange="onEvalCorpusChange()"></select>
+            </div>
+            <div>
+              <div class="field-label"><span>任务名称（保存至 runs/）</span></div>
+              <input id="evalRunName" class="text-input mono" value="my_eval_01" placeholder="例如 my_eval_01">
+            </div>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:end;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div>
+              <div class="field-label"><span>参评管线</span></div>
+              <div class="pipe-check-row" id="evalPipeGroup">
+                <label class="pipe-chip checked"><input type="checkbox" value="baseline" checked onchange="syncEvalPipeChips()"> baseline</label>
+                <label class="pipe-chip checked"><input type="checkbox" value="strong" checked onchange="syncEvalPipeChips()"> strong</label>
+                <label class="pipe-chip"><input type="checkbox" value="visual" onchange="syncEvalPipeChips()"> visual</label>
+                <label class="pipe-chip checked"><input type="checkbox" value="smart" checked onchange="syncEvalPipeChips()"> smart</label>
+              </div>
+            </div>
+            <div>
+              <div class="field-label"><span>推理模式</span></div>
+              <select id="evalModeSelect" class="select-input" style="width:120px;">
+                <option value="offline">离线引擎</option>
+                <option value="live">云端 API</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="margin-bottom:8px;">
+            <div class="field-label">
+              <span>评测题库来源</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" id="evalSrcPasteBtn" onclick="setEvalQuestionSource('paste')">粘贴问题列表</button>
+                <button type="button" class="seg-btn" id="evalSrcQaFileBtn" onclick="setEvalQuestionSource('qa_file')">目录内 qa.jsonl</button>
+              </div>
+            </div>
+
+            <div id="evalPasteWrap">
+              <textarea id="evalQuestionsText" class="question-box mono" style="min-height:112px;font-size:12px;" placeholder="每行一题，支持以下格式：&#10;1) 纯问题：2025年研发工程技术人员有多少人？&#10;2) 含参考答案与页码：问题 | 参考答案 | fin_report_2025.pdf#1"></textarea>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:5px;font-size:11.5px;color:var(--text-muted);">
+                <span>竖线分隔可选字段：问题 | 参考答案 | 文件名.pdf#页码</span>
+                <button type="button" class="btn btn-sm" style="padding:2px 7px;font-size:11px;" onclick="fillSampleEvalQuestions()">填入示例题目</button>
+              </div>
+            </div>
+
+            <div id="evalQaFileWrap" style="display:none;padding:10px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:var(--bg-subtle);font-size:12px;color:var(--text-secondary);">
+              <div id="evalQaFileStatus">正在检查当前目录是否包含 qa.jsonl...</div>
+            </div>
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px;">
+            <button id="btnCreateEvalRun" class="btn btn-primary" style="width:100%;" onclick="submitCreateEvalRun()">开始批量评测</button>
+          </div>
+
+          <div id="evalCreateResultBar" style="display:none;margin-top:10px;padding:9px 10px;border-radius:var(--radius-sm);border:1px solid var(--success-border);background:var(--success-soft);font-size:12px;"></div>
         </div>
-        <div>
-          <input type="file" id="pdfFileInput" accept=".pdf,application/pdf" style="display:none" onchange="handleFileSelect(event)">
-          <button class="btn btn-primary btn-sm" onclick="document.getElementById('pdfFileInput').click()">选择 PDF 上传</button>
-        </div>
-      </div>
 
-      <div id="corpusDocsStrip" class="corpus-docs-strip"></div>
-    </div>
-
-    <div class="card">
-      <div class="field-label">
-        <span>一键装填五大经典四域考题（点击胶囊自动填入标准答案与 Gold 页码）</span>
-        <span style="font-weight:400;color:var(--text-muted);">快捷键 Ctrl + Enter 立即开跑</span>
-      </div>
-      <div id="presetCapsules" class="preset-row"></div>
-
-      <textarea id="arenaQuestion" class="question-box" placeholder="输入针对当前语料库的具体业务问题，例如：远航精密 2025 年度真空传输平台营业收入与毛利率各是多少？"></textarea>
-
-      <div id="presetInsightBanner" class="insight-banner"></div>
-
-      <div class="arena-meta-bar">
-        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;flex:1;">
-          <input id="arenaRefAnswer" class="text-input" style="max-width:360px;font-size:12px;padding:6px 10px;" placeholder="可选：标准参考答案（用于实时核验命中率）">
-          <span id="goldEvidenceBadge" style="font-size:12px;color:var(--text-muted);"></span>
-        </div>
-        <button id="runArenaBtn" class="btn btn-primary" style="padding:9px 20px;font-size:13.5px;" onclick="runArena()">
-          ⚡ 开始同台竞技
-        </button>
-      </div>
-    </div>
-
-    <div id="arenaResultsGrid" class="arena-grid"></div>
-  </section>
-
-  <!-- ==================== 视图 2：实验管理与统计回归中心 ==================== -->
-  <section id="view-experiments" class="view-panel">
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">📊 实验管理与统计回归中心 <span class="status-pill st-muted mono">Experiments &amp; Diff</span></h1>
-        <p class="page-subtitle">浏览本地已归档四域实验、一键重跑零 Key 全量基准，并在共享题集上执行配对置换检验（Sign-Flip Permutation）+ Holm 显著性校正。</p>
-      </div>
-      <div style="display:flex;gap:8px;">
-        <button id="btnRunDemo" class="btn btn-primary" onclick="triggerRunDemo()">🔄 重新运行四域基准 (40 QA)</button>
-        <a id="btnOpenFullReport" href="/api/runs/demo/report" target="_blank" class="btn">📄 打开完整交互体检报告 ↗</a>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">
-        <span>已归档实验列表（<code>runs/</code>）</span>
-        <button class="btn btn-sm" onclick="loadRuns()">刷新列表</button>
-      </div>
-      <div id="runsListContainer" style="overflow-x:auto;"></div>
-    </div>
-
-    <div class="card">
-      <div class="card-title">
-        <span>🔬 配对统计回归对比器（实验 A vs 实验 B · B − A 百分点提升与 95% Bootstrap CI）</span>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:14px;align-items:end;">
-        <div>
-          <div class="field-label">实验 A（基线目录）</div>
-          <select id="cmpRunA" class="select-input" onchange="syncComparePipes('A')"></select>
-        </div>
-        <div>
-          <div class="field-label">管线 A</div>
-          <select id="cmpPipeA" class="select-input"></select>
-        </div>
-        <div>
-          <div class="field-label">实验 B（候选目录）</div>
-          <select id="cmpRunB" class="select-input" onchange="syncComparePipes('B')"></select>
-        </div>
-        <div>
-          <div class="field-label">管线 B</div>
-          <select id="cmpPipeB" class="select-input"></select>
-        </div>
-        <div>
-          <div class="field-label">对比指标</div>
-          <select id="cmpMetric" class="select-input">
-            <option value="ndcg@10">ndcg@10（预注册主指标）</option>
-            <option value="correctness">correctness（答案准确率）</option>
-            <option value="recall@5">recall@5（Top5 页召回）</option>
-            <option value="citation_f1">citation_f1（引用页 F1）</option>
-            <option value="mrr@10">mrr@10</option>
-          </select>
-        </div>
-        <div>
-          <button class="btn btn-primary" style="width:100%;" onclick="runCompare()">运行配对检验</button>
+        <!-- 右栏：历史实验归档列表 -->
+        <div class="card">
+          <div class="card-title">
+            <span>历史评测记录（<code>runs/</code>）</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn btn-sm" onclick="loadRuns()">刷新</button>
+              <button id="btnRunDemo" class="btn btn-sm" onclick="triggerRunDemo()">运行内置四域基准 (40题)</button>
+              <a id="btnOpenFullReport" href="/api/runs/demo/report" target="_blank" class="btn btn-sm">打开最新报告</a>
+            </div>
+          </div>
+          <div id="runsListContainer" style="overflow-x:auto;"></div>
         </div>
       </div>
-      <div id="compareResultBox"></div>
-    </div>
-  </section>
 
-  <!-- ==================== 视图 3：投产落地与 API 交付台 ==================== -->
-  <section id="view-tco" class="view-panel">
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">🚀 投产落地与 API 交付台 <span class="status-pill st-ok mono">Production TCO &amp; Deploy</span></h1>
-        <p class="page-subtitle">拖动业务规模与文档分布滑块，基于 <code>configs/prices.yaml</code> 实测单价实时核算月度/年度人民币总拥有成本，一键复制可投产配置与微服务调用代码。</p>
-      </div>
-    </div>
-
-    <div class="tco-layout">
+      <!-- 配对统计回归对比 -->
       <div class="card">
         <div class="card-title">
-          <span>企业业务规模参数</span>
+          <span>配对统计回归对比（实验 A vs 实验 B · 共享题目置换检验与 95% Bootstrap CI）</span>
         </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:12px;align-items:end;">
+          <div>
+            <div class="field-label">实验 A（基线）</div>
+            <select id="cmpRunA" class="select-input" onchange="syncComparePipes('A')"></select>
+          </div>
+          <div>
+            <div class="field-label">管线 A</div>
+            <select id="cmpPipeA" class="select-input"></select>
+          </div>
+          <div>
+            <div class="field-label">实验 B（候选）</div>
+            <select id="cmpRunB" class="select-input" onchange="syncComparePipes('B')"></select>
+          </div>
+          <div>
+            <div class="field-label">管线 B</div>
+            <select id="cmpPipeB" class="select-input"></select>
+          </div>
+          <div>
+            <div class="field-label">对比指标</div>
+            <select id="cmpMetric" class="select-input">
+              <option value="ndcg@10">ndcg@10（检索排序）</option>
+              <option value="correctness">correctness（答案准确率）</option>
+              <option value="recall@5">recall@5（Top5 页召回）</option>
+              <option value="citation_f1">citation_f1（引用页 F1）</option>
+              <option value="mrr@10">mrr@10</option>
+            </select>
+          </div>
+          <div>
+            <button class="btn btn-primary" style="width:100%;" onclick="runCompare()">运行配对检验</button>
+          </div>
+        </div>
+        <div id="compareResultBox"></div>
+      </div>
+    </section>
 
-        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px;">
-          <button class="btn btn-sm" onclick="applyIndustryPreset(80000,8000,3000,0.35,0.45,0.10,0.10,0.85)">🏦 金融投研年报</button>
-          <button class="btn btn-sm" onclick="applyIndustryPreset(120000,10000,1500,0.30,0.20,0.45,0.05,0.82)">🏛️ 政务红头档案</button>
-          <button class="btn btn-sm" onclick="applyIndustryPreset(40000,3000,2500,0.30,0.25,0.20,0.25,0.85)">🏭 半导体制造 SOP</button>
-          <button class="btn btn-sm" onclick="applyIndustryPreset(60000,6000,4000,0.80,0.15,0.00,0.05,0.85)">⚖️ 纯文本合同库</button>
-        </div>
+    <!-- ==================== 视图 3：成本与接口 ==================== -->
+    <section id="view-tco" class="view-panel">
+      <div class="tco-layout">
+        <div class="card">
+          <div class="card-title">
+            <span>业务规模与文档结构参数</span>
+          </div>
 
-        <div class="slider-group">
-          <div class="field-label"><span>存量知识库总页数</span><span id="lblCorpusPages" class="mono">50,000 页</span></div>
-          <input type="range" id="slCorpusPages" min="1000" max="500000" step="1000" value="50000" oninput="scheduleTcoUpdate()">
-        </div>
-        <div class="slider-group">
-          <div class="field-label"><span>每月新增 / 修订页数</span><span id="lblMonthlyPages" class="mono">5,000 页/月</span></div>
-          <input type="range" id="slMonthlyPages" min="0" max="100000" step="500" value="5000" oninput="scheduleTcoUpdate()">
-        </div>
-        <div class="slider-group">
-          <div class="field-label"><span>日均在线业务提问量 (QPD)</span><span id="lblDailyQueries" class="mono">2,000 次/天</span></div>
-          <input type="range" id="slDailyQueries" min="50" max="50000" step="50" value="2000" oninput="scheduleTcoUpdate()">
-        </div>
-        <div class="slider-group">
-          <div class="field-label"><span>最低可接受综合准确率红线</span><span id="lblQualityFloor" class="mono">82%</span></div>
-          <input type="range" id="slQualityFloor" min="50" max="95" step="1" value="82" oninput="scheduleTcoUpdate()">
-        </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;">
+            <button class="btn btn-sm" onclick="applyIndustryPreset(80000,8000,3000,0.35,0.45,0.10,0.10,0.85)">金融年报库</button>
+            <button class="btn btn-sm" onclick="applyIndustryPreset(120000,10000,1500,0.30,0.20,0.45,0.05,0.82)">政务扫描档案</button>
+            <button class="btn btn-sm" onclick="applyIndustryPreset(40000,3000,2500,0.30,0.25,0.20,0.25,0.85)">制造工程规程</button>
+            <button class="btn btn-sm" onclick="applyIndustryPreset(60000,6000,4000,0.80,0.15,0.00,0.05,0.85)">常规合同库</button>
+          </div>
 
-        <div style="border-top:1px solid var(--border-subtle);padding-top:12px;margin-top:8px;">
-          <div class="field-label" style="margin-bottom:9px;"><span>四域业务文档权重（自动归一化）</span></div>
           <div class="slider-group">
-            <div class="field-label"><span>📑 纯文本 (text)</span><span id="lblWText" class="mono">40%</span></div>
-            <input type="range" id="slWText" min="0" max="100" step="5" value="40" oninput="scheduleTcoUpdate()">
+            <div class="field-label"><span>存量文档总页数</span><span id="lblCorpusPages" class="mono">50,000 页</span></div>
+            <input type="range" id="slCorpusPages" min="1000" max="500000" step="1000" value="50000" oninput="scheduleTcoUpdate()">
           </div>
           <div class="slider-group">
-            <div class="field-label"><span>📊 复杂表格 (table)</span><span id="lblWTable" class="mono">30%</span></div>
-            <input type="range" id="slWTable" min="0" max="100" step="5" value="30" oninput="scheduleTcoUpdate()">
+            <div class="field-label"><span>每月新增 / 修订页数</span><span id="lblMonthlyPages" class="mono">5,000 页/月</span></div>
+            <input type="range" id="slMonthlyPages" min="0" max="100000" step="500" value="5000" oninput="scheduleTcoUpdate()">
           </div>
           <div class="slider-group">
-            <div class="field-label"><span>🏛️ 扫描盖章件 (scan)</span><span id="lblWScan" class="mono">20%</span></div>
-            <input type="range" id="slWScan" min="0" max="100" step="5" value="20" oninput="scheduleTcoUpdate()">
+            <div class="field-label"><span>日均在线提问量</span><span id="lblDailyQueries" class="mono">2,000 次/天</span></div>
+            <input type="range" id="slDailyQueries" min="50" max="50000" step="50" value="2000" oninput="scheduleTcoUpdate()">
           </div>
-          <div class="slider-group" style="margin-bottom:0;">
-            <div class="field-label"><span>📐 公式与工程参数 (formula)</span><span id="lblWFormula" class="mono">10%</span></div>
-            <input type="range" id="slWFormula" min="0" max="100" step="5" value="10" oninput="scheduleTcoUpdate()">
+          <div class="slider-group">
+            <div class="field-label"><span>最低目标综合准确率</span><span id="lblQualityFloor" class="mono">82%</span></div>
+            <input type="range" id="slQualityFloor" min="50" max="95" step="1" value="82" oninput="scheduleTcoUpdate()">
+          </div>
+
+          <div style="border-top:1px solid var(--border-subtle);padding-top:10px;margin-top:8px;">
+            <div class="field-label" style="margin-bottom:8px;"><span>文档类型分布权重（自动归一化）</span></div>
+            <div class="slider-group">
+              <div class="field-label"><span>纯文本 (text)</span><span id="lblWText" class="mono">40%</span></div>
+              <input type="range" id="slWText" min="0" max="100" step="5" value="40" oninput="scheduleTcoUpdate()">
+            </div>
+            <div class="slider-group">
+              <div class="field-label"><span>多栏与复杂表格 (table)</span><span id="lblWTable" class="mono">30%</span></div>
+              <input type="range" id="slWTable" min="0" max="100" step="5" value="30" oninput="scheduleTcoUpdate()">
+            </div>
+            <div class="slider-group">
+              <div class="field-label"><span>扫描与盖章件 (scan)</span><span id="lblWScan" class="mono">20%</span></div>
+              <input type="range" id="slWScan" min="0" max="100" step="5" value="20" oninput="scheduleTcoUpdate()">
+            </div>
+            <div class="slider-group" style="margin-bottom:0;">
+              <div class="field-label"><span>公式与技术参数 (formula)</span><span id="lblWFormula" class="mono">10%</span></div>
+              <input type="range" id="slWFormula" min="0" max="100" step="5" value="10" oninput="scheduleTcoUpdate()">
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="card" id="tcoSummaryCard">
+            <div class="card-title"><span>年度/月度人民币成本估算与管线选型</span></div>
+            <div id="tcoRecommendationBanner" class="insight-banner show" style="margin-top:0;margin-bottom:10px;"></div>
+            <div id="tcoBarsContainer"></div>
+          </div>
+
+          <div class="code-grid">
+            <div class="code-card">
+              <div class="code-head">
+                <span>管线 YAML 配置</span>
+                <button class="btn btn-sm" style="padding:2px 8px;font-size:11px;" onclick="copyCode('codeYaml', this)">复制代码</button>
+              </div>
+              <pre id="codeYaml" class="code-pre"></pre>
+            </div>
+            <div class="code-card">
+              <div class="code-head">
+                <span>cURL 接口调用</span>
+                <button class="btn btn-sm" style="padding:2px 8px;font-size:11px;" onclick="copyCode('codeCurl', this)">复制代码</button>
+              </div>
+              <pre id="codeCurl" class="code-pre"></pre>
+            </div>
+            <div class="code-card">
+              <div class="code-head">
+                <span>Python httpx 接入</span>
+                <button class="btn btn-sm" style="padding:2px 8px;font-size:11px;" onclick="copyCode('codePython', this)">复制代码</button>
+              </div>
+              <pre id="codePython" class="code-pre"></pre>
+            </div>
           </div>
         </div>
       </div>
+    </section>
 
-      <div>
-        <div class="card" id="tcoSummaryCard">
-          <div class="card-title"><span>人民币 TCO 账单对比与选型推荐</span></div>
-          <div id="tcoRecommendationBanner" class="insight-banner show" style="margin-top:0;margin-bottom:14px;font-weight:500;"></div>
-          <div id="tcoBarsContainer"></div>
-        </div>
-
-        <div class="code-grid">
-          <div class="code-card">
-            <div class="code-head">
-              <span>1 · Production YAML 配置</span>
-              <button class="btn btn-sm" style="padding:3px 9px;font-size:11px;" onclick="copyCode('codeYaml', this)">📋 复制</button>
-            </div>
-            <pre id="codeYaml" class="code-pre"></pre>
+    <!-- ==================== 视图 4：设置与环境 ==================== -->
+    <section id="view-doctor" class="view-panel">
+      <div class="card">
+        <div class="card-title">
+          <div>
+            <span>云端大模型 API 密钥配置（写入工作区 <code>.env</code>）</span>
+            <div style="font-size:11.5px;font-weight:400;color:var(--text-muted);margin-top:2px;">已保存密钥仅展示脱敏掩码，留空保存不会覆盖已有密钥；更新后自动刷新云端管线缓存。</div>
           </div>
-          <div class="code-card">
-            <div class="code-head">
-              <span>2 · cURL 微服务直连</span>
-              <button class="btn btn-sm" style="padding:3px 9px;font-size:11px;" onclick="copyCode('codeCurl', this)">📋 复制</button>
-            </div>
-            <pre id="codeCurl" class="code-pre"></pre>
-          </div>
-          <div class="code-card">
-            <div class="code-head">
-              <span>3 · Python httpx 业务接入</span>
-              <button class="btn btn-sm" style="padding:3px 9px;font-size:11px;" onclick="copyCode('codePython', this)">📋 复制</button>
-            </div>
-            <pre id="codePython" class="code-pre"></pre>
+          <div style="display:flex;gap:8px;">
+            <button id="btnSaveEnvKeys" class="btn btn-primary" onclick="saveEnvKeys(false)">保存密钥</button>
+            <button id="btnPingEnvKeys" class="btn" onclick="testEnvConnection()">测试连接</button>
           </div>
         </div>
+        <div id="envKeysFormRows"></div>
       </div>
-    </div>
-  </section>
 
-  <!-- ==================== 视图 4：系统就绪自检 ==================== -->
-  <section id="view-doctor" class="view-panel">
-    <div class="page-header">
-      <div>
-        <h1 class="page-title">🩺 系统环境与密钥就绪自检 <span class="status-pill st-ok mono">System Doctor</span></h1>
-        <p class="page-subtitle">秒级核验 PDF 解析渲染引擎、稠密/稀疏检索组件、分词器离线资产与网关 API 密钥状态（严守零明文泄露纪律）。</p>
-      </div>
-      <div>
-        <button id="btnDoctorPing" class="btn btn-primary" onclick="loadDoctor(true)">🔌 实测云端网关连通性 (--ping)</button>
-      </div>
-    </div>
+      <div id="doctorKpiRow" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:12px;"></div>
+      <div id="doctorCardsGrid" class="doctor-grid"></div>
+    </section>
 
-    <div id="doctorKpiRow" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin-bottom:16px;"></div>
-    <div id="doctorCardsGrid" class="doctor-grid"></div>
-  </section>
+  </main>
+</div>
 
-</main>
-
-<!-- 高清 PDF 物理原页对照灯箱 Modal -->
+<!-- PDF 物理原页预览弹窗 -->
 <div id="pdfModal" class="modal-backdrop" onclick="onModalBackdropClick(event)">
   <div class="modal-dialog">
     <div class="modal-header">
-      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-        <span style="font-weight:700;font-size:14.5px;" id="modalDocTitle">PDF 原页核验</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span style="font-weight:600;font-size:13.5px;" id="modalDocTitle">PDF 原页预览</span>
         <span class="status-pill st-ok mono" id="modalPageBadge">第 1 页</span>
       </div>
-      <div style="display:flex;align-items:center;gap:7px;">
-        <button class="btn btn-sm" onclick="stepModalPage(-1)">◀ 上一页</button>
-        <button class="btn btn-sm" onclick="stepModalPage(1)">下一页 ▶</button>
-        <button class="btn btn-sm" id="modalZoomBtn" onclick="toggleModalZoom()">🔍 150% 放大细节</button>
-        <button class="btn btn-sm" onclick="closePdfModal()">✕ 关闭 (Esc)</button>
+      <div style="display:flex;align-items:center;gap:6px;">
+        <button class="btn btn-sm" onclick="stepModalPage(-1)">上一页</button>
+        <button class="btn btn-sm" onclick="stepModalPage(1)">下一页</button>
+        <button class="btn btn-sm" id="modalZoomBtn" onclick="toggleModalZoom()">150% 放大</button>
+        <button class="btn btn-sm" onclick="closePdfModal()">关闭 (Esc)</button>
       </div>
     </div>
     <div class="modal-body">
       <img id="modalPdfImg" src="" alt="PDF 物理原页高清渲染">
     </div>
     <div class="modal-footer">
-      <span id="modalContextHint">实时由 PyMuPDF (fitz) 物理渲染原文档字节流，绝非近似文本重构。</span>
+      <span id="modalContextHint">由 PyMuPDF 直接渲染 PDF 物理页图像，用于核对原文表格与印章扫描内容。</span>
       <span class="mono" id="modalCorpusTag"></span>
     </div>
   </div>
@@ -3199,9 +4089,20 @@ const STATE = {
   mode: 'offline',
   activePreset: null,
   goldEvidence: [],
+  lastArenaData: null,
   runs: [],
+  evalQuestionSource: 'paste',
+  envKeys: [],
+  readyLive: false,
   modal: { corpus: 'cdocrag-mini', doc: '', page: 1, maxPages: 99, zoomed: false },
   tcoTimer: null,
+};
+
+const VIEW_META = {
+  arena: { title: '问答对比', sub: 'Pipeline Arena' },
+  experiments: { title: '批量评测', sub: 'Batch Evaluation' },
+  tco: { title: '成本与接口', sub: 'TCO & REST API' },
+  doctor: { title: '设置与环境', sub: 'Environment & Keys' },
 };
 
 function escHtml(str) {
@@ -3221,6 +4122,22 @@ function showToast(msg) {
   el._t = setTimeout(() => el.classList.remove('show'), 2800);
 }
 
+async function copyTextSafe(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  document.execCommand('copy');
+  document.body.removeChild(ta);
+}
+
 /* 主题切换 */
 function initTheme() {
   const saved = localStorage.getItem('ragdoctor_studio_theme') || 'light';
@@ -3229,8 +4146,7 @@ function initTheme() {
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
   localStorage.setItem('ragdoctor_studio_theme', theme);
-  document.getElementById('themeIcon').textContent = theme === 'dark' ? '☀️' : '🌙';
-  document.getElementById('themeLabel').textContent = theme === 'dark' ? '切换浅色模式' : '切换深色模式';
+  document.getElementById('themeLabel').textContent = theme === 'dark' ? '切换浅色外观' : '切换深色外观';
 }
 function toggleTheme() {
   const cur = document.documentElement.getAttribute('data-theme') || 'light';
@@ -3245,12 +4161,161 @@ function switchView(viewId) {
   });
   const target = document.getElementById('view-' + viewId);
   if (target) target.classList.add('active');
-  if (viewId === 'experiments') loadRuns();
+
+  const meta = VIEW_META[viewId] || VIEW_META.arena;
+  document.getElementById('topbarTitle').textContent = meta.title;
+  document.getElementById('topbarSub').textContent = meta.sub;
+
+  if (viewId === 'experiments') {
+    syncEvalCorporaOptions();
+    loadRuns();
+  }
   if (viewId === 'tco') updateTco();
-  if (viewId === 'doctor') loadDoctor(false);
+  if (viewId === 'doctor') {
+    loadEnvConfig();
+    loadDoctor(false);
+  }
 }
 
-/* 语料库与预设题加载 */
+function jumpToKeyConfig() {
+  switchView('doctor');
+  setTimeout(() => {
+    const firstInput = document.querySelector('#envKeysFormRows input[type="password"], #envKeysFormRows input[type="text"]');
+    if (firstInput) firstInput.focus();
+  }, 80);
+}
+
+function openCorpusAction(kind) {
+  switchView('arena');
+  if (kind === 'upload') {
+    toggleMountZone(false);
+    toggleUploadZone(true);
+  } else if (kind === 'mount') {
+    toggleUploadZone(false);
+    toggleMountZone(true);
+    setTimeout(() => document.getElementById('mountPathInput').focus(), 50);
+  }
+}
+
+/* 顶部与设置页 API Key 配置读写 */
+async function loadEnvConfig() {
+  try {
+    const resp = await fetch('/api/config/env');
+    const data = await resp.json();
+    if (!resp.ok) return;
+    STATE.envKeys = data.keys || [];
+    STATE.readyLive = Boolean(data.ready_live);
+    renderTopbarEnvIndicator();
+    renderEnvKeysForm();
+  } catch (_) {
+    // 忽略后台静默检查异常
+  }
+}
+
+function renderTopbarEnvIndicator() {
+  const dot = document.getElementById('topbarEnvDot');
+  const txt = document.getElementById('topbarEnvText');
+  const configuredCount = STATE.envKeys.filter(k => k.configured).length;
+  if (STATE.readyLive) {
+    dot.className = 'status-dot dot-ok';
+    txt.textContent = `已配置密钥 (${configuredCount})`;
+  } else {
+    dot.className = 'status-dot dot-warn';
+    txt.textContent = '未配置云端密钥';
+  }
+}
+
+function renderEnvKeysForm() {
+  const box = document.getElementById('envKeysFormRows');
+  if (!box) return;
+  box.innerHTML = STATE.envKeys.map((item, idx) => {
+    const badge = item.configured
+      ? `<span class="status-pill st-ok mono">已配置 ${escHtml(item.masked)}</span>`
+      : `<span class="status-pill st-muted">未配置</span>`;
+    return `
+      <div class="env-key-row">
+        <div>
+          <div class="mono" style="font-weight:600;font-size:12.5px;">${escHtml(item.name)}</div>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">${escHtml(item.description || '')}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <input
+            type="password"
+            class="text-input mono env-key-input"
+            id="envInput_${idx}"
+            data-env-name="${escHtml(item.name)}"
+            autocomplete="off"
+            placeholder="${item.configured ? '当前 ' + escHtml(item.masked) + '（留空保持不变，输入新值覆盖）' : '粘贴对应平台 API Key（例如 sk-...）'}"
+          >
+          <button type="button" class="btn btn-sm" onclick="toggleKeyVisibility('envInput_${idx}', this)">显示</button>
+        </div>
+        <div style="min-width:140px;text-align:right;">${badge}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+function toggleKeyVisibility(inputId, btn) {
+  const inp = document.getElementById(inputId);
+  if (!inp) return;
+  if (inp.type === 'password') {
+    inp.type = 'text';
+    btn.textContent = '隐藏';
+  } else {
+    inp.type = 'password';
+    btn.textContent = '显示';
+  }
+}
+
+async function saveEnvKeys(silentIfEmpty) {
+  const inputs = Array.from(document.querySelectorAll('.env-key-input'));
+  const keysPayload = {};
+  let count = 0;
+  for (const inp of inputs) {
+    const val = inp.value.trim();
+    if (val && !val.includes('****')) {
+      keysPayload[inp.dataset.envName] = val;
+      count += 1;
+    }
+  }
+  if (count === 0) {
+    if (!silentIfEmpty) showToast('未输入新的密钥内容，现有配置保持不变');
+    return false;
+  }
+
+  const btn = document.getElementById('btnSaveEnvKeys');
+  btn.disabled = true;
+  btn.textContent = '保存中...';
+  try {
+    const resp = await fetch('/api/config/env', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ keys: keysPayload }),
+    });
+    const res = await resp.json();
+    if (!resp.ok) throw new Error(res.error || '保存密钥失败');
+    STATE.envKeys = res.keys || [];
+    STATE.readyLive = Boolean(res.ready_live);
+    renderTopbarEnvIndicator();
+    renderEnvKeysForm();
+    await loadDoctor(false);
+    showToast(`已保存 ${res.updated.length} 项密钥至 .env`);
+    return true;
+  } catch (err) {
+    showToast('保存失败: ' + err.message);
+    return false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存密钥';
+  }
+}
+
+async function testEnvConnection() {
+  await saveEnvKeys(true);
+  await loadDoctor(true);
+}
+
+/* 语料库与示例问题加载 */
 async function loadCorpora(preferredCorpus) {
   try {
     const resp = await fetch('/api/corpora');
@@ -3261,16 +4326,20 @@ async function loadCorpora(preferredCorpus) {
     const sel = document.getElementById('corpusSelect');
     const keep = preferredCorpus || STATE.activeCorpus || 'cdocrag-mini';
     sel.innerHTML = STATE.corpora.map(c =>
-      `<option value="${escHtml(c.id)}">${escHtml(c.name)} (${c.doc_count} PDF · ${c.total_pages} 页)</option>`
+      `<option value="${escHtml(c.id)}">${escHtml(c.name)} (${c.doc_count} PDF / ${c.total_pages} 页)</option>`
     ).join('');
     if (STATE.corpora.some(c => c.id === keep)) {
       sel.value = keep;
       STATE.activeCorpus = keep;
+    } else if (STATE.corpora.length > 0) {
+      sel.value = STATE.corpora[0].id;
+      STATE.activeCorpus = STATE.corpora[0].id;
     }
     renderCorpusDocsStrip();
     renderPresets();
+    syncEvalCorporaOptions();
   } catch (err) {
-    showToast('加载语料库失败: ' + err.message);
+    showToast('加载文档库失败: ' + err.message);
   }
 }
 
@@ -3283,31 +4352,120 @@ function renderCorpusDocsStrip() {
   const c = STATE.corpora.find(x => x.id === STATE.activeCorpus);
   const statEl = document.getElementById('corpusStatText');
   const strip = document.getElementById('corpusDocsStrip');
+  const topSum = document.getElementById('topbarCorpusSummary');
+  const unmountBtn = document.getElementById('unmountCorpusBtn');
   if (!c) {
     statEl.textContent = '';
     strip.innerHTML = '';
+    topSum.textContent = '当前语料：未选择';
+    unmountBtn.style.display = 'none';
     return;
   }
-  statEl.textContent = `${c.doc_count} 份 PDF · 共 ${c.total_pages} 页`;
+  statEl.textContent = `${c.doc_count} 份 PDF · ${c.total_pages} 页`;
+  topSum.textContent = `当前语料：${c.name} (${c.doc_count} PDF / ${c.total_pages} 页)`;
+  unmountBtn.style.display = c.mounted ? 'inline-flex' : 'none';
+
   if (!c.docs || c.docs.length === 0) {
-    strip.innerHTML = `<span style="font-size:12px;color:var(--text-muted);">当前语料库暂无 PDF，点击右上角「拖拽 / 上传自有 PDF」即可添加文档。</span>`;
+    strip.innerHTML = `<span style="font-size:12px;color:var(--text-muted);">当前文档库暂无 PDF，可点击顶部「上传 PDF」或「挂载本地目录」添加文档。</span>`;
     return;
   }
-  strip.innerHTML = `<span style="font-size:11.5px;color:var(--text-muted);align-self:center;margin-right:4px;">点击预览原件：</span>` +
-    c.docs.map(d =>
-      `<button class="doc-pill" onclick="openPdfModal('${escHtml(c.id)}', '${escHtml(d.doc)}', 1, ${d.pages || 1})">
-        📄 ${escHtml(d.doc)} <span class="mono" style="opacity:0.7;">(${d.pages}p)</span>
-      </button>`
-    ).join('');
+  const isUploads = c.id === 'studio_uploads';
+  strip.innerHTML = `<span style="font-size:11.5px;color:var(--text-muted);margin-right:2px;">文档预览：</span>` +
+    c.docs.map(d => {
+      const delBtn = isUploads
+        ? `<button type="button" class="doc-del-btn" title="从上传库删除 ${escHtml(d.doc)}" onclick="deleteUploadedPdf(event, '${escHtml(d.doc)}')">&times;</button>`
+        : '';
+      return `<span class="doc-item-wrap">
+        <button type="button" class="doc-pill" onclick="openPdfModal('${escHtml(c.id)}', '${escHtml(d.doc)}', 1, ${d.pages || 1})">
+          <span>${escHtml(d.doc)}</span>
+          <span class="mono" style="color:var(--text-muted);">(${d.pages}p)</span>
+        </button>${delBtn}
+      </span>`;
+    }).join('');
+}
+
+async function deleteUploadedPdf(ev, docName) {
+  ev.stopPropagation();
+  try {
+    const qs = new URLSearchParams({ doc: docName });
+    const resp = await fetch('/api/upload-pdf?' + qs.toString(), { method: 'DELETE' });
+    const res = await resp.json();
+    if (!resp.ok) throw new Error(res.error || '删除失败');
+    showToast(`已删除上传文件 ${res.deleted}`);
+    await loadCorpora('studio_uploads');
+  } catch (err) {
+    showToast('删除失败: ' + err.message);
+  }
+}
+
+function toggleUploadZone(forceState) {
+  const el = document.getElementById('uploadZone');
+  const next = typeof forceState === 'boolean' ? forceState : !el.classList.contains('open');
+  el.classList.toggle('open', next);
+}
+
+function toggleMountZone(forceState) {
+  const el = document.getElementById('mountZone');
+  const next = typeof forceState === 'boolean' ? forceState : !el.classList.contains('open');
+  el.classList.toggle('open', next);
+}
+
+async function submitMountCorpus() {
+  const pathVal = document.getElementById('mountPathInput').value.trim();
+  const labelVal = document.getElementById('mountLabelInput').value.trim();
+  if (!pathVal) {
+    showToast('请输入本地 PDF 文件夹路径');
+    return;
+  }
+  const btn = document.getElementById('mountSubmitBtn');
+  btn.disabled = true;
+  btn.textContent = '挂载中...';
+  try {
+    const resp = await fetch('/api/corpora/mount', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: pathVal, label: labelVal }),
+    });
+    const res = await resp.json();
+    if (!resp.ok) throw new Error(res.error || '挂载目录失败');
+    document.getElementById('mountPathInput').value = '';
+    document.getElementById('mountLabelInput').value = '';
+    toggleMountZone(false);
+    STATE.goldEvidence = [];
+    document.getElementById('goldEvidenceBadge').innerHTML = '';
+    document.getElementById('arenaRefAnswer').value = '';
+    await loadCorpora(res.corpus.id);
+    showToast(`已挂载目录：${res.corpus.label}（${res.corpus.doc_count} 份 PDF）`);
+  } catch (err) {
+    showToast('挂载失败: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '确认挂载';
+  }
+}
+
+async function unmountActiveCorpus() {
+  const cid = STATE.activeCorpus;
+  const c = STATE.corpora.find(x => x.id === cid);
+  if (!c || !c.mounted) return;
+  try {
+    const qs = new URLSearchParams({ id: cid });
+    const resp = await fetch('/api/corpora/mount?' + qs.toString(), { method: 'DELETE' });
+    const res = await resp.json();
+    if (!resp.ok) throw new Error(res.error || '移除挂载失败');
+    showToast('已移除挂载目录（本地原文件未改动）');
+    await loadCorpora('cdocrag-mini');
+  } catch (err) {
+    showToast('操作失败: ' + err.message);
+  }
 }
 
 function renderPresets() {
   const wrap = document.getElementById('presetCapsules');
-  const icons = { table: '📊', scan: '🏛️', formula: '📐', text: '📑' };
+  const domainShort = { table: '表格', scan: '扫描', formula: '公式', text: '文本' };
   wrap.innerHTML = STATE.presets.map((p, idx) => `
-    <button class="preset-pill ${STATE.activePreset === p.id ? 'active' : ''}" onclick="selectPreset(${idx})">
-      <span>${icons[p.domain] || '⚡'}</span>
-      <span class="domain-tag">${escHtml(p.domain_label)}</span>
+    <button type="button" class="preset-pill ${STATE.activePreset === p.id ? 'active' : ''}" onclick="selectPreset(${idx})">
+      <span class="domain-tag">${escHtml(domainShort[p.domain] || p.domain_label)}</span>
       <span>${escHtml(p.short_title)}</span>
     </button>
   `).join('');
@@ -3328,7 +4486,7 @@ function selectPreset(idx) {
 
   const insightEl = document.getElementById('presetInsightBanner');
   if (p.insight) {
-    insightEl.textContent = '💡 ' + p.insight;
+    insightEl.textContent = p.insight;
     insightEl.classList.add('show');
   } else {
     insightEl.classList.remove('show');
@@ -3337,7 +4495,7 @@ function selectPreset(idx) {
   const goldEl = document.getElementById('goldEvidenceBadge');
   if (STATE.goldEvidence.length > 0) {
     const ev = STATE.goldEvidence[0];
-    goldEl.innerHTML = `Gold 证据页：<button class="cite-chip" onclick="openPdfModal('${escHtml(STATE.activeCorpus)}', '${escHtml(ev.doc)}', ${ev.page}, 20)">★ 《${escHtml(ev.doc)}》第 ${ev.page} 页</button>`;
+    goldEl.innerHTML = `标准证据页：<button type="button" class="cite-chip" onclick="openPdfModal('${escHtml(STATE.activeCorpus)}', '${escHtml(ev.doc)}', ${ev.page}, 20)">《${escHtml(ev.doc)}》第 ${ev.page} 页</button>`;
   } else {
     goldEl.innerHTML = '';
   }
@@ -3357,10 +4515,7 @@ function syncPipeChips() {
   });
 }
 
-/* PDF 拖拽上传逻辑 */
-function toggleUploadZone() {
-  document.getElementById('uploadZone').classList.toggle('open');
-}
+/* 多文件 PDF 拖拽与批量上传 */
 function handleDragOver(e) {
   e.preventDefault();
   document.getElementById('uploadZone').classList.add('dragover');
@@ -3371,84 +4526,106 @@ function handleDragLeave() {
 function handlePdfDrop(e) {
   e.preventDefault();
   document.getElementById('uploadZone').classList.remove('dragover');
-  const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (file) uploadPdfFile(file);
+  const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+  if (files.length > 0) uploadPdfFiles(files);
 }
 function handleFileSelect(e) {
-  const file = e.target.files && e.target.files[0];
-  if (file) uploadPdfFile(file);
+  const files = e.target.files ? Array.from(e.target.files) : [];
+  if (files.length > 0) uploadPdfFiles(files);
   e.target.value = '';
 }
-function uploadPdfFile(file) {
-  if (!file.name.toLowerCase().endsWith('.pdf')) {
-    showToast('仅支持上传 .pdf 文件');
-    return;
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('读取本地文件失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadPdfFiles(files) {
+  const valid = [];
+  for (const f of files) {
+    if (!f.name.toLowerCase().endsWith('.pdf')) {
+      showToast(`已跳过非 PDF 文件: ${f.name}`);
+      continue;
+    }
+    if (f.size > 30 * 1024 * 1024) {
+      showToast(`文件超过 30MB 上限: ${f.name}`);
+      continue;
+    }
+    valid.push(f);
   }
-  if (file.size > 30 * 1024 * 1024) {
-    showToast('文件超过 30MB 上限');
-    return;
-  }
-  const reader = new FileReader();
-  reader.onload = async () => {
+  if (valid.length === 0) return;
+
+  const prog = document.getElementById('uploadProgressText');
+  let okCount = 0;
+  for (let i = 0; i < valid.length; i++) {
+    const file = valid[i];
+    prog.textContent = `正在上传 (${i + 1}/${valid.length})：${file.name} ...`;
     try {
-      showToast('正在上传并校验 PDF...');
+      const dataUrl = await readFileAsDataUrl(file);
       const resp = await fetch('/api/upload-pdf', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename: file.name, content_b64: reader.result }),
+        body: JSON.stringify({ filename: file.name, content_b64: dataUrl }),
       });
       const res = await resp.json();
       if (!resp.ok) throw new Error(res.error || '上传失败');
-      showToast(`✔ 已上传《${res.filename}》（${res.pages} 页），已切换至上传语料库`);
-      STATE.goldEvidence = [];
-      document.getElementById('goldEvidenceBadge').innerHTML = '';
-      document.getElementById('arenaRefAnswer').value = '';
-      await loadCorpora('studio_uploads');
+      okCount += 1;
     } catch (err) {
-      showToast('上传失败: ' + err.message);
+      showToast(`上传 ${file.name} 失败: ${err.message}`);
     }
-  };
-  reader.readAsDataURL(file);
+  }
+  prog.textContent = `已完成上传 ${okCount}/${valid.length} 份 PDF，存储于 runs/studio_uploads/。`;
+  if (okCount > 0) {
+    STATE.goldEvidence = [];
+    document.getElementById('goldEvidenceBadge').innerHTML = '';
+    document.getElementById('arenaRefAnswer').value = '';
+    await loadCorpora('studio_uploads');
+    showToast(`成功上传 ${okCount} 份 PDF，已切换至上传文档库`);
+  }
 }
 
-/* 答案内联页码引用高亮为可点击芯片 */
+/* 答案内联页码引用高亮为可点击标签 */
 function renderAnswerWithCitations(answerText, corpusId) {
   const safe = escHtml(answerText || '');
   const bookRe = /《\s*([^》]+?\.pdf)\s*》\s*第\s*(\d+)\s*页/gi;
   return safe.replace(bookRe, (match, docName, pageStr) => {
     const pageNo = parseInt(pageStr, 10) || 1;
-    return `<button class="cite-chip" title="点击打开高清 PDF 原页核验" onclick="openPdfModal('${escHtml(corpusId)}', '${docName}', ${pageNo}, 30)">📖 《${docName}》第 ${pageNo} 页</button>`;
+    return `<button type="button" class="cite-chip" title="点击打开 PDF 原页核验" onclick="openPdfModal('${escHtml(corpusId)}', '${docName}', ${pageNo}, 30)">《${docName}》第 ${pageNo} 页</button>`;
   });
 }
 
-/* 运行多管线竞技场 */
+/* 运行多管线问答对比 */
 async function runArena() {
   const question = document.getElementById('arenaQuestion').value.trim();
   if (!question) {
-    showToast('请先输入提问或点击上方经典考题胶囊');
+    showToast('请先输入问题或点击示例问题');
     return;
   }
   const selectedPipes = Array.from(document.querySelectorAll('#pipelineCheckGroup input:checked')).map(i => i.value);
   if (selectedPipes.length === 0) {
-    showToast('请至少勾选一条管线');
+    showToast('请至少选择一条对比管线');
     return;
   }
 
   const btn = document.getElementById('runArenaBtn');
   const grid = document.getElementById('arenaResultsGrid');
   btn.disabled = true;
-  btn.textContent = '⏳ 正在真实解析检索中...';
+  btn.textContent = '对比运行中...';
 
   grid.innerHTML = selectedPipes.map(p => `
     <div class="pipe-result-card">
       <div class="pipe-card-head">
-        <span class="pipe-name-wrap">${escHtml(p.toUpperCase())}</span>
-        <span class="status-pill st-muted">运行中...</span>
+        <span class="pipe-name-wrap mono">${escHtml(p)}</span>
+        <span class="status-pill st-muted">运行中</span>
       </div>
-      <div style="padding:18px;display:flex;flex-direction:column;gap:10px;">
-        <div class="skeleton" style="height:18px;width:75%;"></div>
-        <div class="skeleton" style="height:18px;width:92%;"></div>
-        <div class="skeleton" style="height:110px;width:100%;margin-top:8px;"></div>
+      <div style="padding:14px;display:flex;flex-direction:column;gap:8px;">
+        <div class="skeleton" style="height:14px;width:72%;"></div>
+        <div class="skeleton" style="height:14px;width:90%;"></div>
+        <div class="skeleton" style="height:96px;width:100%;margin-top:6px;"></div>
       </div>
     </div>
   `).join('');
@@ -3468,48 +4645,50 @@ async function runArena() {
       }),
     });
     const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || '竞技场请求失败');
+    if (!resp.ok) throw new Error(data.error || '问答对比请求失败');
+    STATE.lastArenaData = data;
+    document.getElementById('copyArenaMdBtn').style.display = 'inline-flex';
     renderArenaCards(data);
   } catch (err) {
-    grid.innerHTML = `<div class="card" style="border-color:var(--rose);color:var(--rose);">运行异常：${escHtml(err.message)}</div>`;
+    grid.innerHTML = `<div class="card" style="border-color:var(--danger);color:var(--danger);">运行失败：${escHtml(err.message)}</div>`;
   } finally {
     btn.disabled = false;
-    btn.textContent = '⚡ 开始同台竞技';
+    btn.textContent = '运行对比';
   }
 }
 
 function renderArenaCards(data) {
   const grid = document.getElementById('arenaResultsGrid');
   const pipeLabels = {
-    baseline: 'P1 · Baseline 纯文本',
-    strong: 'P2 · Strong 结构化重排',
-    visual: 'P3 · Visual 视觉看图',
-    smart: 'P4 · Smart 自适应路由',
+    baseline: 'P1 Baseline（纯文本滑窗）',
+    strong: 'P2 Strong（结构化混合重排）',
+    visual: 'P3 Visual（整页多模态视觉）',
+    smart: 'P4 Smart（自适应双路路由）',
   };
 
   grid.innerHTML = (data.results || []).map(item => {
-    let badgeHtml = `<span class="status-pill st-ok">✔ 已完成</span>`;
+    let badgeHtml = `<span class="status-pill st-ok">已完成</span>`;
     let cardCls = 'pipe-result-card';
     if (item.status === 'error') {
-      badgeHtml = `<span class="status-pill st-err">✘ 运行报错</span>`;
+      badgeHtml = `<span class="status-pill st-err">运行报错</span>`;
     } else if (item.verdict) {
       const v = item.verdict.label;
       if (v === 'CORRECT') {
-        badgeHtml = `<span class="status-pill st-ok">✔ 准确命中</span>`;
+        badgeHtml = `<span class="status-pill st-ok">准确命中</span>`;
         cardCls += ' highlight-correct';
       } else if (v === 'PARTIAL') {
-        badgeHtml = `<span class="status-pill st-warn">◐ 部分命中</span>`;
+        badgeHtml = `<span class="status-pill st-warn">部分命中</span>`;
       } else if (v === 'ABSTAIN') {
-        badgeHtml = `<span class="status-pill st-muted">○ 诚实拒答</span>`;
+        badgeHtml = `<span class="status-pill st-muted">诚实拒答</span>`;
       } else {
-        badgeHtml = `<span class="status-pill st-err">✘ 数值偏差</span>`;
+        badgeHtml = `<span class="status-pill st-err">数值偏差</span>`;
       }
     } else if (item.abstained) {
-      badgeHtml = `<span class="status-pill st-muted">○ 资料不足拒答</span>`;
+      badgeHtml = `<span class="status-pill st-muted">资料不足拒答</span>`;
     }
 
     const routeTag = item.routed_branch
-      ? `<span class="domain-tag mono" title="Smart 自适应实际路由分支">${item.routed_branch === 'structured_fast' ? '⚡ 结构化快路' : '👁 视觉兜底'}</span>`
+      ? `<span class="domain-tag mono" title="Smart 路由分支">${item.routed_branch === 'structured_fast' ? '结构化快路' : '视觉兜底'}</span>`
       : '';
 
     const citeDisplay = item.citation_f1 !== null && item.citation_f1 !== undefined
@@ -3520,20 +4699,20 @@ function renderArenaCards(data) {
       .map(([k, v]) => `${k}: ${v}ms`).join(' | ');
 
     const bodyContent = item.status === 'error'
-      ? `<span style="color:var(--rose);font-size:13px;">${escHtml(item.error)}</span>`
+      ? `<span style="color:var(--danger);font-size:12.5px;">${escHtml(item.error)}</span>`
       : renderAnswerWithCitations(item.answer, data.corpus);
 
     const thumbsHtml = (item.page_hits || []).length > 0
       ? `<div class="thumb-section">
           <div class="thumb-strip-title">
-            <span>命中 PDF 物理原页 Top ${item.page_hits.length}（点击放大核验）</span>
-            <span class="mono">${item.index_cached ? '⚡ 内存热索引' : '🔨 首次建库'}</span>
+            <span>检索命中页 Top ${item.page_hits.length}（点击放大）</span>
+            <span class="mono">${item.index_cached ? '缓存索引' : '新建索引'}</span>
           </div>
           <div class="thumb-strip">
             ${item.page_hits.map(ph => `
               <div class="thumb-item ${ph.is_gold ? 'gold-hit' : ''}"
                    onclick="openPdfModal('${escHtml(data.corpus)}', '${escHtml(ph.doc)}', ${ph.page}, 30)">
-                ${ph.is_gold ? '<span class="gold-ribbon">★ Gold</span>' : ''}
+                ${ph.is_gold ? '<span class="gold-ribbon">Gold</span>' : ''}
                 <img src="${escHtml(ph.thumbnail_url)}" alt="${escHtml(ph.doc)} p${ph.page}" loading="lazy">
                 <div class="thumb-cap mono" title="${escHtml(ph.doc)} 第 ${ph.page} 页">p.${ph.page} · ${escHtml(ph.doc)}</div>
               </div>
@@ -3544,10 +4723,10 @@ function renderArenaCards(data) {
 
     const snippetsHtml = (item.snippets || []).length > 0
       ? `<details class="snippets-details">
-          <summary>查看检索命中上下文摘要 (Top ${item.snippets.length})</summary>
+          <summary>检索片段明细 (Top ${item.snippets.length})</summary>
           ${item.snippets.map(s => `
             <div class="snippet-box">
-              <div class="mono" style="font-weight:700;margin-bottom:2px;color:var(--text-primary);">
+              <div class="mono" style="font-weight:600;margin-bottom:2px;color:var(--text-primary);">
                 #${s.rank} 《${escHtml(s.doc)}》p.${(s.pages || []).join(',')} · score=${s.score}
               </div>
               <div>${escHtml(s.text)}</div>
@@ -3567,15 +4746,15 @@ function renderArenaCards(data) {
         </div>
         <div class="pipe-kpi-strip mono">
           <div class="pipe-kpi-cell">
-            <div class="kpi-lbl">标准单问成本</div>
+            <div class="kpi-lbl">单问成本</div>
             <div class="kpi-val">¥${Number(item.cost_rmb || 0).toFixed(5)}</div>
           </div>
           <div class="pipe-kpi-cell" title="${escHtml(stageTip)}">
-            <div class="kpi-lbl">检索+生成耗时</div>
+            <div class="kpi-lbl">总耗时</div>
             <div class="kpi-val">${Number(item.latency_ms || 0).toFixed(1)} ms</div>
           </div>
           <div class="pipe-kpi-cell">
-            <div class="kpi-lbl">Citation F1</div>
+            <div class="kpi-lbl">引用页 F1</div>
             <div class="kpi-val">${escHtml(citeDisplay)}</div>
           </div>
         </div>
@@ -3587,7 +4766,44 @@ function renderArenaCards(data) {
   }).join('');
 }
 
-/* PDF 灯箱 Modal 控制 */
+async function copyArenaMarkdown() {
+  const d = STATE.lastArenaData;
+  if (!d || !d.results) {
+    showToast('暂无可复制的对比结果');
+    return;
+  }
+  const lines = [];
+  lines.push(`### RAGDoctor 问答对比实测`);
+  lines.push(`- **文档库**：\`${d.corpus}\`（模式：\`${d.mode}\`）`);
+  lines.push(`- **问题**：${d.question}`);
+  if (d.reference_answer) {
+    lines.push(`- **参考答案**：${d.reference_answer}`);
+  }
+  lines.push('');
+  lines.push(`| 管线 | 判定状态 | 单问成本 (RMB) | 耗时 (ms) | 引用页 |`);
+  lines.push(`| :--- | :--- | :---: | :---: | :--- |`);
+  for (const r of d.results) {
+    const st = r.status === 'error'
+      ? '运行报错'
+      : (r.verdict ? r.verdict.label : (r.abstained ? '拒答' : '已完成'));
+    const cites = (r.citations || []).map(c => `${c.doc}#p${c.page}`).join(', ') || '-';
+    lines.push(`| \`${r.pipeline}\` | ${st} | ¥${Number(r.cost_rmb || 0).toFixed(5)} | ${Number(r.latency_ms || 0).toFixed(1)} | ${cites} |`);
+  }
+  lines.push('');
+  for (const r of d.results) {
+    lines.push(`**[\`${r.pipeline}\`] 回答**：`);
+    lines.push(`> ${(r.status === 'error' ? r.error : r.answer || '').replace(/\n/g, '\n> ')}`);
+    lines.push('');
+  }
+  try {
+    await copyTextSafe(lines.join('\n'));
+    showToast('已复制对比结果 Markdown，可直接粘贴至飞书/钉钉/企微');
+  } catch (err) {
+    showToast('复制失败: ' + err.message);
+  }
+}
+
+/* PDF 预览弹窗控制 */
 function openPdfModal(corpus, doc, page, maxPagesHint) {
   const cObj = STATE.corpora.find(x => x.id === corpus);
   const dObj = cObj && cObj.docs ? cObj.docs.find(d => d.doc === doc) : null;
@@ -3603,8 +4819,8 @@ function refreshModalImage() {
   const m = STATE.modal;
   const img = document.getElementById('modalPdfImg');
   img.classList.toggle('zoomed', m.zoomed);
-  document.getElementById('modalZoomBtn').textContent = m.zoomed ? '🔎 适应窗口' : '🔍 150% 放大细节';
-  document.getElementById('modalDocTitle').textContent = `《${m.doc}》物理原页对照`;
+  document.getElementById('modalZoomBtn').textContent = m.zoomed ? '适应窗口' : '150% 放大';
+  document.getElementById('modalDocTitle').textContent = `《${m.doc}》原页预览`;
   document.getElementById('modalPageBadge').textContent = `第 ${m.page} / ${m.maxPages} 页`;
   document.getElementById('modalCorpusTag').textContent = `corpus=${m.corpus} · dpi=210`;
   const qs = new URLSearchParams({ corpus: m.corpus, doc: m.doc, page: String(m.page), dpi: '210' });
@@ -3627,45 +4843,168 @@ function onModalBackdropClick(e) {
   if (e.target.id === 'pdfModal') closePdfModal();
 }
 
-/* ==================== 视图 2：实验中心与配对对比 ==================== */
-async function loadRuns() {
+/* ==================== 视图 2：批量评测（新建任务 + 历史记录 + 配对检验） ==================== */
+function syncEvalCorporaOptions() {
+  const sel = document.getElementById('evalCorpusSelect');
+  if (!sel) return;
+  const prev = sel.value || STATE.activeCorpus || 'cdocrag-mini';
+  sel.innerHTML = STATE.corpora.map(c =>
+    `<option value="${escHtml(c.id)}">${escHtml(c.name)} (${c.doc_count} PDF${c.has_qa ? ' · 含 qa.jsonl' : ''})</option>`
+  ).join('');
+  if (STATE.corpora.some(c => c.id === prev)) {
+    sel.value = prev;
+  }
+  onEvalCorpusChange();
+}
+
+function onEvalCorpusChange() {
+  const sel = document.getElementById('evalCorpusSelect');
+  const statusEl = document.getElementById('evalQaFileStatus');
+  if (!sel || !statusEl) return;
+  const c = STATE.corpora.find(x => x.id === sel.value);
+  if (c && c.has_qa) {
+    statusEl.innerHTML = `当前文档库目录下已检测到 <code>qa.jsonl</code>，可直接用于全量评测。`;
+  } else {
+    statusEl.innerHTML = `<span style="color:var(--warn);">当前文档库目录下未检测到 qa.jsonl，请切换为「粘贴问题列表」直接输入评测题目。</span>`;
+  }
+}
+
+function syncEvalPipeChips() {
+  document.querySelectorAll('#evalPipeGroup .pipe-chip').forEach(lbl => {
+    const cb = lbl.querySelector('input');
+    lbl.classList.toggle('checked', cb.checked);
+  });
+}
+
+function setEvalQuestionSource(src) {
+  STATE.evalQuestionSource = src;
+  document.getElementById('evalSrcPasteBtn').classList.toggle('active', src === 'paste');
+  document.getElementById('evalSrcQaFileBtn').classList.toggle('active', src === 'qa_file');
+  document.getElementById('evalPasteWrap').style.display = src === 'paste' ? 'block' : 'none';
+  document.getElementById('evalQaFileWrap').style.display = src === 'qa_file' ? 'block' : 'none';
+  onEvalCorpusChange();
+}
+
+function fillSampleEvalQuestions() {
+  const cId = document.getElementById('evalCorpusSelect').value;
+  if (cId === 'cdocrag-mini') {
+    document.getElementById('evalQuestionsText').value = [
+      '远航精密 2025 年度真空传输平台(EFEM/VTM)实现营业收入多少，同比变动和毛利率各是多少？ | 2025 年度收入 16.80 亿元，同比增长 34.4%，毛利率 49.6% | fin_report_2025.pdf#2',
+      '苏园能审〔2025〕078 号节能批复中，云枢华东智算中心一期年总用电量配额上限和绿电直购最低比例是多少？ | 年总用电量配额上限 3.76 亿千瓦时，绿电直购最低比例 45% | scan_archive_notices.pdf#2',
+      '远航精密截至 2025 年末在职员工总数和研发工程技术人员分别是多少？ | 员工总数 2,860 人，其中研发及工程技术人员 945 人 | fin_report_2025.pdf#1',
+    ].join('\n');
+  } else {
+    const c = STATE.corpora.find(x => x.id === cId);
+    const firstDoc = c && c.docs && c.docs[0] ? c.docs[0].doc : 'example.pdf';
+    document.getElementById('evalQuestionsText').value = [
+      '这份文档的核心结论或关键指标是什么？',
+      `请列出关键金额或技术指标数值 | | ${firstDoc}#1`,
+    ].join('\n');
+  }
+}
+
+async function submitCreateEvalRun() {
+  const corpus = document.getElementById('evalCorpusSelect').value;
+  const runName = document.getElementById('evalRunName').value.trim();
+  const mode = document.getElementById('evalModeSelect').value;
+  const pipes = Array.from(document.querySelectorAll('#evalPipeGroup input:checked')).map(i => i.value);
+  if (pipes.length === 0) {
+    showToast('请至少勾选一条参评管线');
+    return;
+  }
+  const useCorpusQa = STATE.evalQuestionSource === 'qa_file';
+  const questionsText = document.getElementById('evalQuestionsText').value.trim();
+  if (!useCorpusQa && !questionsText) {
+    showToast('请粘贴评测问题（每行一题），或切换使用目录内 qa.jsonl');
+    return;
+  }
+
+  const btn = document.getElementById('btnCreateEvalRun');
+  const resBar = document.getElementById('evalCreateResultBar');
+  btn.disabled = true;
+  btn.textContent = '正在执行批量评测与生成报告...';
+  resBar.style.display = 'none';
+
+  try {
+    const resp = await fetch('/api/runs/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        corpus,
+        run_name: runName,
+        pipelines: pipes,
+        mode,
+        use_corpus_qa: useCorpusQa,
+        questions_text: questionsText,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || '创建评测任务失败');
+
+    resBar.style.display = 'block';
+    resBar.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span>评测完成：<b>runs/${escHtml(data.name)}</b>（共 ${data.qa_count} 题 · ${escHtml((data.pipelines || []).join(', '))}）</span>
+        <span style="display:inline-flex;gap:6px;">
+          <a class="btn btn-sm" href="${escHtml(data.report_url)}" target="_blank">打开完整报告</a>
+          <a class="btn btn-sm" href="${escHtml(data.csv_url)}" download>导出 CSV</a>
+        </span>
+      </div>
+    `;
+    showToast(`评测任务 ${data.name} 已完成`);
+    await loadRuns(data.name);
+  } catch (err) {
+    showToast('批量评测失败: ' + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '开始批量评测';
+  }
+}
+
+async function loadRuns(focusRunName) {
   const box = document.getElementById('runsListContainer');
   try {
     const resp = await fetch('/api/runs');
     const data = await resp.json();
     STATE.runs = data.runs || [];
     if (STATE.runs.length === 0) {
-      box.innerHTML = `<div style="padding:18px;color:var(--text-muted);font-size:13.5px;">暂无已归档实验，点击右上角「重新运行四域基准 (40 QA)」即可在数秒内生成完整三管线评测档案。</div>`;
+      box.innerHTML = `<div style="padding:14px;color:var(--text-muted);font-size:12.5px;">暂无历史评测记录。可在左侧新建自定义评测任务，或点击右上角「运行内置四域基准 (40题)」。</div>`;
       return;
     }
 
     let rowsHtml = '';
     for (const r of STATE.runs) {
       const modeTag = r.demo_offline_mode
-        ? `<span class="status-pill st-muted">离线真检</span>`
-        : `<span class="status-pill st-ok">云端评测</span>`;
+        ? `<span class="status-pill st-muted">离线</span>`
+        : `<span class="status-pill st-ok">云端</span>`;
       const pipeSummaries = (r.pipelines || []).map(p => {
         const h = (r.headline || {})[p] || {};
         const ndcg = h['ndcg@10'] != null ? (h['ndcg@10'] * 100).toFixed(1) + '%' : '—';
         const corr = h['correctness'] != null ? (h['correctness'] * 100).toFixed(1) + '%' : '—';
         const cost = h['mean_cost_rmb'] != null ? '¥' + Number(h['mean_cost_rmb']).toFixed(5) : '—';
-        return `<div class="mono" style="font-size:12px;margin-bottom:2px;"><b>${escHtml(p)}</b>: nDCG@10=${ndcg} · 准确率=${corr} · 均价=${cost}</div>`;
+        return `<div class="mono" style="font-size:11.5px;margin-bottom:2px;"><b>${escHtml(p)}</b>: nDCG=${ndcg} · 准确率=${corr} · 均价=${cost}</div>`;
       }).join('');
+      const csvHref = r.csv_url || (`/api/runs/${encodeURIComponent(r.name)}/export.csv`);
 
       rowsHtml += `
         <tr>
-          <td class="mono" style="font-weight:700;">runs/${escHtml(r.name)}</td>
+          <td class="mono" style="font-weight:600;">runs/${escHtml(r.name)}</td>
           <td>${modeTag}</td>
           <td class="mono">${r.qa_count} 题</td>
           <td>${pipeSummaries}</td>
-          <td class="mono" style="font-size:12px;color:var(--text-muted);">${escHtml(r.created_at || '')}</td>
-          <td><a class="btn btn-sm" href="${escHtml(r.report_url)}" target="_blank">查看报告 ↗</a></td>
+          <td class="mono" style="font-size:11.5px;color:var(--text-muted);">${escHtml((r.created_at || '').slice(0, 19).replace('T', ' '))}</td>
+          <td>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;">
+              <a class="btn btn-sm" href="${escHtml(r.report_url)}" target="_blank">打开完整报告</a>
+              <a class="btn btn-sm" href="${escHtml(csvHref)}" download>导出 CSV</a>
+            </div>
+          </td>
         </tr>
       `;
     }
     box.innerHTML = `
       <table class="data-table">
-        <thead><tr><th>实验目录</th><th>口径</th><th>题量</th><th>总体核心指标汇总</th><th>归档时间</th><th>操作</th></tr></thead>
+        <thead><tr><th>任务目录</th><th>模式</th><th>题量</th><th>核心指标汇总</th><th>创建时间</th><th>报告与数据</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
       </table>
     `;
@@ -3675,13 +5014,18 @@ async function loadRuns() {
     const opts = STATE.runs.map(r => `<option value="${escHtml(r.name)}">runs/${escHtml(r.name)}</option>`).join('');
     selA.innerHTML = opts;
     selB.innerHTML = opts;
-    if (STATE.runs.length > 1) selB.selectedIndex = 1;
+    if (focusRunName && STATE.runs.some(r => r.name === focusRunName)) {
+      selA.value = focusRunName;
+      selB.value = focusRunName;
+    } else if (STATE.runs.length > 1) {
+      selB.selectedIndex = 1;
+    }
     document.getElementById('btnOpenFullReport').href = STATE.runs[0].report_url;
     syncComparePipes('A');
     syncComparePipes('B', true);
     runCompare();
   } catch (err) {
-    box.innerHTML = `<div style="color:var(--rose);">读取实验列表失败：${escHtml(err.message)}</div>`;
+    box.innerHTML = `<div style="color:var(--danger);">读取评测列表失败：${escHtml(err.message)}</div>`;
   }
 }
 
@@ -3689,28 +5033,29 @@ function syncComparePipes(side, preferSecondPipe) {
   const runSel = document.getElementById('cmpRun' + side);
   const pipeSel = document.getElementById('cmpPipe' + side);
   const rObj = STATE.runs.find(r => r.name === runSel.value);
-  const pipes = (rObj && rObj.pipelines) ? rObj.pipelines : ['baseline'];
+  const pipes = (rObj && rObj.pipelines && rObj.pipelines.length) ? rObj.pipelines : ['baseline'];
   pipeSel.innerHTML = pipes.map(p => `<option value="${escHtml(p)}">${escHtml(p)}</option>`).join('');
-  if (preferSecondPipe && pipes.includes('strong')) {
-    pipeSel.value = 'strong';
+  if (preferSecondPipe) {
+    if (pipes.includes('strong') && pipes[0] !== 'strong') pipeSel.value = 'strong';
+    else if (pipes.length > 1) pipeSel.selectedIndex = 1;
   }
 }
 
 async function triggerRunDemo() {
   const btn = document.getElementById('btnRunDemo');
   btn.disabled = true;
-  btn.textContent = '⏳ 正在评测 8 份 PDF × 40 题...';
+  btn.textContent = '基准运行中...';
   try {
     const resp = await fetch('/api/run-demo', { method: 'POST' });
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || '运行失败');
-    showToast('✔ 四域基准评测已完成并刷新 runs/demo_report.html');
-    await loadRuns();
+    showToast('四域基准评测已完成，报告已更新');
+    await loadRuns('demo');
   } catch (err) {
     showToast('运行失败: ' + err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = '🔄 重新运行四域基准 (40 QA)';
+    btn.textContent = '运行内置四域基准 (40题)';
   }
 }
 
@@ -3736,39 +5081,39 @@ async function runCompare() {
       : '—';
 
     box.innerHTML = `
-      <div style="font-size:12.5px;color:var(--text-secondary);margin-bottom:10px;">
-        配对样本数：<b class="mono">${diff.shared_qids}</b> 题 · 对比：
+      <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">
+        共享配对题数：<b class="mono">${diff.shared_qids}</b> 题 · 对比：
         <code class="mono">${escHtml(diff.run_a)}(${escHtml(diff.pipeline_a)})</code> vs
         <code class="mono">${escHtml(diff.run_b)}(${escHtml(diff.pipeline_b)})</code> ·
-        单题均价变化：<b class="mono">${costDelta}</b>
+        单题均价差：<b class="mono">${costDelta}</b>
       </div>
       <table class="data-table mono">
         <thead>
           <tr>
-            <th>分域桶 (Bucket)</th>
+            <th>分域 (Bucket)</th>
             <th>题数 n</th>
             <th>A 均值</th>
             <th>B 均值</th>
-            <th>提升 Δ (B − A)</th>
+            <th>差值 (B − A)</th>
             <th>95% Bootstrap CI</th>
-            <th>置换检验 p 值 (Holm 校正)</th>
+            <th>置换检验 p 值 (Holm)</th>
           </tr>
         </thead>
         <tbody>
           ${(diff.rows || []).map(row => {
             const pp = row.diff * 100;
             const sign = pp > 0 ? '+' : '';
-            const color = pp > 0.01 ? 'var(--emerald)' : (pp < -0.01 ? 'var(--rose)' : 'var(--text-secondary)');
+            const color = pp > 0.01 ? 'var(--success)' : (pp < -0.01 ? 'var(--danger)' : 'var(--text-secondary)');
             const sigBadge = row.significant
-              ? `<span class="status-pill st-ok">★ 显著 p=${Number(row.p_value).toFixed(4)}</span>`
+              ? `<span class="status-pill st-ok">显著 p=${Number(row.p_value).toFixed(4)}</span>`
               : `<span class="status-pill st-muted">ns (p=${Number(row.p_value).toFixed(4)})</span>`;
             return `
-              <tr style="${row.bucket === '总体' ? 'font-weight:700;background:var(--bg-subtle);' : ''}">
+              <tr style="${row.bucket === '总体' ? 'font-weight:600;background:var(--bg-subtle);' : ''}">
                 <td>${escHtml(row.bucket)}</td>
                 <td>${row.n}</td>
                 <td>${(row.mean_a * 100).toFixed(1)}%</td>
                 <td>${(row.mean_b * 100).toFixed(1)}%</td>
-                <td style="color:${color};font-weight:700;">${sign}${pp.toFixed(1)} pp</td>
+                <td style="color:${color};font-weight:600;">${sign}${pp.toFixed(1)} pp</td>
                 <td>[${(row.ci_low * 100).toFixed(1)}, ${(row.ci_high * 100).toFixed(1)}] pp</td>
                 <td>${sigBadge}</td>
               </tr>
@@ -3778,11 +5123,11 @@ async function runCompare() {
       </table>
     `;
   } catch (err) {
-    box.innerHTML = `<div style="color:var(--amber);font-size:13px;">提示：${escHtml(err.message)}</div>`;
+    box.innerHTML = `<div style="color:var(--text-muted);font-size:12px;">对比提示：${escHtml(err.message)}</div>`;
   }
 }
 
-/* ==================== 视图 3：企业投产 TCO 精算器 ==================== */
+/* ==================== 视图 3：成本与接口 ==================== */
 function applyIndustryPreset(cp, mp, dq, wt, wtb, wsc, wfm, qf) {
   document.getElementById('slCorpusPages').value = cp;
   document.getElementById('slMonthlyPages').value = mp;
@@ -3845,9 +5190,9 @@ async function updateTco() {
       body: JSON.stringify(payload),
     });
     const data = await resp.json();
-    if (!resp.ok) throw new Error(data.error || 'TCO 测算失败');
+    if (!resp.ok) throw new Error(data.error || 'TCO 估算失败');
 
-    document.getElementById('tcoRecommendationBanner').textContent = '🏆 ' + data.recommendation_reason;
+    document.getElementById('tcoRecommendationBanner').textContent = data.recommendation_reason;
     const maxAnnual = Math.max(1, ...(data.pipelines || []).map(r => r.annual_total_rmb));
 
     document.getElementById('tcoBarsContainer').innerHTML = (data.pipelines || []).map(r => {
@@ -3855,26 +5200,26 @@ async function updateTco() {
       const widthPct = Math.max(3, Math.min(100, (r.annual_total_rmb / maxAnnual) * 100));
       const qualBadge = r.meets_quality_floor
         ? `<span class="status-pill st-ok">达标 ${(r.estimated_quality * 100).toFixed(1)}%</span>`
-        : `<span class="status-pill st-warn">未达标 ${(r.estimated_quality * 100).toFixed(1)}%</span>`;
+        : `<span class="status-pill st-warn">低于目标 ${(r.estimated_quality * 100).toFixed(1)}%</span>`;
       const saveTag = r.savings_vs_visual_pct > 0
-        ? `<span class="mono" style="color:var(--emerald);font-weight:700;font-size:12px;">省 ${r.savings_vs_visual_pct.toFixed(1)}%</span>`
-        : `<span class="mono" style="color:var(--text-muted);font-size:12px;">全量视觉基准</span>`;
+        ? `<span class="mono" style="color:var(--success);font-weight:600;font-size:11.5px;">较全视觉省 ${r.savings_vs_visual_pct.toFixed(1)}%</span>`
+        : `<span class="mono" style="color:var(--text-muted);font-size:11.5px;">全视觉基准</span>`;
 
       return `
         <div class="tco-bar-row ${isRec ? 'recommended' : ''}">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <div style="font-weight:700;font-size:13.5px;">
-              ${escHtml(r.label)} ${isRec ? '<span class="status-pill st-ok">★ 推荐落地</span>' : ''}
+            <div style="font-weight:600;font-size:13px;">
+              ${escHtml(r.label)} ${isRec ? '<span class="status-pill st-ok">推荐方案</span>' : ''}
             </div>
             <div style="display:flex;align-items:center;gap:10px;">
               ${qualBadge}
               ${saveTag}
-              <span class="mono" style="font-weight:700;font-size:14.5px;">月均 ¥${Number(r.monthly_total_rmb).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}</span>
+              <span class="mono" style="font-weight:600;font-size:13.5px;">月均 ¥${Number(r.monthly_total_rmb).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}</span>
             </div>
           </div>
           <div class="tco-track"><div class="tco-fill" style="width:${widthPct.toFixed(1)}%;"></div></div>
-          <div class="mono" style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-secondary);flex-wrap:wrap;gap:6px;">
-            <span>首年总 TCO：<b>¥${Number(r.annual_total_rmb).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}</b></span>
+          <div class="mono" style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-secondary);flex-wrap:wrap;gap:6px;">
+            <span>首年总计：<b>¥${Number(r.annual_total_rmb).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})}</b></span>
             <span>存量建库：¥${r.initial_index_rmb.toFixed(2)} · 月增量索引：¥${r.monthly_incremental_index_rmb.toFixed(2)} · 月在线问答：¥${r.monthly_query_rmb.toFixed(2)}</span>
           </div>
         </div>
@@ -3886,78 +5231,85 @@ async function updateTco() {
     document.getElementById('codeCurl').textContent = sn.curl || '';
     document.getElementById('codePython').textContent = sn.python || '';
   } catch (err) {
-    showToast('TCO 计算异常: ' + err.message);
+    showToast('成本计算失败: ' + err.message);
   }
 }
 
-function copyCode(elId, btn) {
+async function copyCode(elId, btn) {
   const txt = document.getElementById(elId).textContent;
-  navigator.clipboard.writeText(txt).then(() => {
+  try {
+    await copyTextSafe(txt);
     const old = btn.textContent;
-    btn.textContent = '✔ 已复制';
-    setTimeout(() => { btn.textContent = old; }, 1600);
-  });
+    btn.textContent = '已复制';
+    setTimeout(() => { btn.textContent = old; }, 1500);
+  } catch (err) {
+    showToast('复制失败: ' + err.message);
+  }
 }
 
-/* ==================== 视图 4：系统就绪自检 ==================== */
+/* ==================== 视图 4：设置与环境自检 ==================== */
 async function loadDoctor(ping) {
-  const btn = document.getElementById('btnDoctorPing');
-  if (ping) {
+  const btn = document.getElementById('btnPingEnvKeys');
+  if (ping && btn) {
     btn.disabled = true;
-    btn.textContent = '⏳ 正在探活各云端网关...';
+    btn.textContent = '连接测试中...';
   }
   try {
     const resp = await fetch('/api/doctor?ping=' + (ping ? '1' : '0'));
     const data = await resp.json();
     const checks = data.checks || [];
+    STATE.readyLive = Boolean(data.ready_live);
+    renderTopbarEnvIndicator();
 
     document.getElementById('doctorKpiRow').innerHTML = `
       <div class="card" style="margin:0;">
-        <div class="kpi-lbl">离线零 Key 检索引擎</div>
-        <div class="kpi-val" style="margin-top:4px;color:${data.ready_offline ? 'var(--emerald)' : 'var(--rose)'};">
-          ${data.ready_offline ? '● 100% 就绪可跑' : '● 缺少基础依赖'}
+        <div class="kpi-lbl">离线检索引擎</div>
+        <div class="kpi-val" style="margin-top:4px;color:${data.ready_offline ? 'var(--success)' : 'var(--danger)'};">
+          ${data.ready_offline ? '已就绪' : '缺少依赖'}
         </div>
       </div>
       <div class="card" style="margin:0;">
-        <div class="kpi-lbl">云端大模型 API 密钥</div>
-        <div class="kpi-val" style="margin-top:4px;color:${data.ready_live ? 'var(--emerald)' : 'var(--amber)'};">
-          ${data.ready_live ? '● 已检测密钥就绪' : '○ 未配置（可用离线引擎）'}
+        <div class="kpi-lbl">云端大模型密钥</div>
+        <div class="kpi-val" style="margin-top:4px;color:${data.ready_live ? 'var(--success)' : 'var(--warn)'};">
+          ${data.ready_live ? (ping ? '网关探活通过' : '已配置密钥') : '未配置（可使用离线引擎）'}
         </div>
       </div>
       <div class="card" style="margin:0;">
-        <div class="kpi-lbl">运行时版本</div>
+        <div class="kpi-lbl">运行环境</div>
         <div class="kpi-val mono" style="margin-top:4px;">Python ${escHtml(data.python_version)} · ${escHtml(data.platform)}</div>
       </div>
     `;
 
     const badgeFor = st => {
-      if (st === 'OK') return `<span class="status-pill st-ok">✔ 就绪</span>`;
-      if (st === 'WARN') return `<span class="status-pill st-warn">⚠ 注意</span>`;
-      if (st === 'MISSING') return `<span class="status-pill st-err">✘ 缺失</span>`;
-      return `<span class="status-pill st-muted">○ 可选</span>`;
+      if (st === 'OK') return `<span class="status-pill st-ok">正常</span>`;
+      if (st === 'WARN') return `<span class="status-pill st-warn">提示</span>`;
+      if (st === 'MISSING') return `<span class="status-pill st-err">缺失</span>`;
+      return `<span class="status-pill st-muted">可选</span>`;
     };
 
     document.getElementById('doctorCardsGrid').innerHTML = checks.map(c => `
       <div class="doc-check-card">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <span style="font-size:11px;font-weight:700;color:var(--text-muted);">${escHtml(c.category)}</span>
+          <span style="font-size:11px;font-weight:600;color:var(--text-muted);">${escHtml(c.category)}</span>
           ${badgeFor(c.status)}
         </div>
-        <div style="font-weight:700;font-size:13.5px;">${escHtml(c.item)}</div>
+        <div style="font-weight:600;font-size:13px;">${escHtml(c.item)}</div>
         <div style="font-size:12px;color:var(--text-secondary);">${escHtml(c.note)}</div>
       </div>
     `).join('');
+
+    if (ping) showToast('已完成网关连通性测试');
   } catch (err) {
-    showToast('系统自检失败: ' + err.message);
+    showToast('环境检查失败: ' + err.message);
   } finally {
-    if (ping) {
+    if (ping && btn) {
       btn.disabled = false;
-      btn.textContent = '🔌 实测云端网关连通性 (--ping)';
+      btn.textContent = '测试连接';
     }
   }
 }
 
-/* 键盘快捷键支持 */
+/* 键盘快捷键 */
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') closePdfModal();
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -3972,10 +5324,10 @@ document.addEventListener('keydown', e => {
   }
 });
 
-/* 初始化工作台 */
+/* 初始化 */
 window.addEventListener('DOMContentLoaded', async () => {
   initTheme();
-  await loadCorpora('cdocrag-mini');
+  await Promise.all([loadCorpora('cdocrag-mini'), loadEnvConfig()]);
   if (STATE.presets.length > 0) selectPreset(0);
   const qs = new URLSearchParams(window.location.search);
   if (qs.get('view')) switchView(qs.get('view'));

@@ -16,7 +16,6 @@ from pathlib import Path
 
 import httpx
 import pymupdf
-import pytest
 from typer.testing import CliRunner
 
 from ragdoctor.cli import app
@@ -293,3 +292,94 @@ class TestWebStudioAndProductionAPI:
             server.shutdown()
             server.server_close()
             studio_app.close()
+
+    def test_colleague_workflows_env_mount_custom_eval_csv_and_zero_emoji(self, tmp_path, monkeypatch):
+        """验证同事日常真用流程：网页端脱敏配密钥、挂载本地文件夹、粘贴问题批量评测导出 CSV，且界面零装饰 Emoji。"""
+        import re as _re
+
+        from ragdoctor.report.html import render_html
+
+        emoji_re = _re.compile(r"[\U00010000-\U0010ffff]")
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        local_docs = tmp_path / "my_contracts"
+        local_docs.mkdir()
+        (local_docs / "sample_annual_report.pdf").write_bytes(
+            (EXAMPLES_DIR / "sample_annual_report.pdf").read_bytes()
+        )
+
+        # 避免污染当前进程真实环境变量
+        monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+        studio = StudioApp(workspace=ws)
+        try:
+            # 1) 网页端保存密钥与脱敏读取（绝不回显明文，拦截非法变量名注入）
+            r_bad_env = studio.handle_request(
+                "POST",
+                "/api/config/env",
+                json.dumps({"keys": {"PATH": "/evil"}}).encode("utf-8"),
+            )
+            assert r_bad_env.status == 400
+
+            r_save = studio.handle_request(
+                "POST",
+                "/api/config/env",
+                json.dumps({"keys": {"SILICONFLOW_API_KEY": "sk-abcd1234efgh5678"}}).encode("utf-8"),
+            )
+            assert r_save.status == 200
+            r_get_env = studio.handle_request("GET", "/api/config/env")
+            env_text = r_get_env.body.decode("utf-8")
+            assert "sk-abcd1234efgh5678" not in env_text  # 明文绝不泄漏
+            assert "5678" in env_text
+
+            # 2) 上传后单文件删除
+            pdf_bytes = (EXAMPLES_DIR / "sample_annual_report.pdf").read_bytes()
+            studio.handle_request(
+                "POST",
+                "/api/upload-pdf",
+                json.dumps({"filename": "temp_del.pdf", "content_b64": base64.b64encode(pdf_bytes).decode()}).encode(),
+            )
+            assert (ws / "runs" / "studio_uploads" / "temp_del.pdf").is_file()
+            r_del = studio.handle_request("DELETE", "/api/upload-pdf?doc=temp_del.pdf")
+            assert r_del.status == 200
+            assert not (ws / "runs" / "studio_uploads" / "temp_del.pdf").exists()
+
+            # 3) 直接挂载本机已有 PDF 文件夹 + 粘贴自定义问题发起批量评测 + 导出 Excel CSV
+            r_mount = studio.handle_request(
+                "POST",
+                "/api/corpora/mount",
+                json.dumps({"path": str(local_docs), "label": "2025合同目录"}).encode("utf-8"),
+            )
+            assert r_mount.status == 200
+            mount_id = json.loads(r_mount.body)["corpus"]["id"]
+
+            r_eval = studio.handle_request(
+                "POST",
+                "/api/runs/create",
+                json.dumps(
+                    {
+                        "run_name": "team_batch_01",
+                        "corpus": mount_id,
+                        "pipelines": ["baseline", "strong"],
+                        "mode": "offline",
+                        "questions_text": (
+                            "华星智能 2024 年度营业收入是多少？ | 营业收入 28.76 亿元 | sample_annual_report.pdf#2\n"
+                            "2024 年公司研发费用同比增长多少？ | 同比增长 18.3% | sample_annual_report.pdf#3"
+                        ),
+                    }
+                ).encode("utf-8"),
+            )
+            assert r_eval.status == 200, r_eval.body.decode("utf-8")
+            assert (ws / "runs" / "team_batch_01" / "summary.json").is_file()
+
+            r_csv = studio.handle_request("GET", "/api/runs/team_batch_01/export.csv")
+            assert r_csv.status == 200
+            assert r_csv.body.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM 供中文 Excel 直接打开
+
+            # 4) 验证 Studio 首页与新版体检报告 HTML 均已彻底清除装饰性 Emoji
+            spa_html = studio.handle_request("GET", "/").body.decode("utf-8")
+            rep_html = render_html(ws / "runs" / "team_batch_01")
+            assert emoji_re.search(spa_html) is None
+            assert emoji_re.search(rep_html) is None
+            assert "ragdoctor_details.csv" in rep_html
+        finally:
+            studio.close()

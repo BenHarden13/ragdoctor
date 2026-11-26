@@ -1,15 +1,15 @@
-"""单文件交互式旗舰级 HTML 体检看板（M3/M4 交付面：Executive Radar + 分域矩阵 + 归因与帕累托 + TCO 测算器 + Badcase 诊断台）。
+"""单文件交互式 HTML 分域体检报告（工程诊断面板：核心结论与五维雷达 + 分域矩阵 + 失败归因与帕累托 + TCO 测算 + 逐题诊断与 CSV/PDF 导出）。
 
 单文件硬约束：
-- **零外部网络请求**：不引任何 CDN JS/CSS/字体（``src="http`` 与 ``href="http`` 恒为 0），双击离线即开；
-- **数据源唯一**：全部聚合数字直接读 ``summary.json`` / ``manifest.json``，与终端报告严格同源；
-- **多维交互诊断**：
-  1. Sticky Glass 导航栏 + Light/Dark 双主题无缝切换（``localStorage`` 持久化，全局 ``tabular-nums`` 数字对齐）；
-  2. 首屏 Executive Hero + 五维能力雷达图（纯文本 / 多栏表格 / 盖章扫描件 / 数学公式 / 出处引用F1）；
-  3. 现代化分域对比矩阵（支持指标速切与全部展开、单元格内嵌微进度条、显著性胶囊徽章 ``+41 ▲``）；
-  4. 失败归因三分解（圆角分段条 + 悬浮提示 + 处方药签）、带渐变面积层的 Recall@k 曲线、带甜点区与前沿线的成本-效果帕累托图；
-  5. 企业生产落地 TCO 预算测算器（文档千页规模 × 日均问答量双滑块实时推演首月总预算与最优达标管线）；
-  6. 高颜值 Badcase 横向诊断台（实时计数胶囊、答案出处页码胶囊高亮、多管线自适应网格对比与逐条下钻）。
+- **零外部网络请求**：不引任何外部 JS/CSS/字体（``src="http`` 与 ``href="http`` 恒为 0），离线双击即开；
+- **数据源唯一**：全部聚合数字直接读取 ``summary.json`` / ``manifest.json``，与终端报告严格同源；
+- **工程化协作与诊断**：
+  1. 顶栏集成一键导出 UTF-8 BOM CSV 明细（Excel 直接打开不乱码）、打印/导出 PDF（专用 ``@media print`` 排版）与浅色/深色外观切换；
+  2. 紧凑实验报告头 + 五维能力雷达图（纯文本 / 多栏表格 / 盖章扫描件 / 数学公式 / 出处引用F1）；
+  3. 分域对比矩阵（支持指标速切与全部展开、单元格微进度条、Holm 校正显著性标记 ``▲`` / ``▼``）；
+  4. 失败归因三分解、Recall@k 曲线、成本-效果帕累托前沿图；
+  5. 生产环境 TCO 成本测算器（文档规模 × 日均问答量双滑块实时核算首月总预算与达标最低成本方案）；
+  6. 逐题下钻与按题横向对比诊断台（支持分域/错题筛选、关键词检索、答案出处页码 ``.cite-chip`` 高亮）。
 """
 
 from __future__ import annotations
@@ -28,14 +28,12 @@ from ragdoctor.eval.retrieval_metrics import normalize_doc_id
 from ragdoctor.eval.runner import OVERALL_BUCKET, load_manifest, load_summary
 
 _COLORS = (
-    "#2563eb",  # Royal Blue
-    "#059669",  # Emerald
-    "#7c3aed",  # Violet
-    "#d97706",  # Amber
-    "#db2777",  # Pink / Rose
-    "#0891b2",  # Cyan
-    "#4f46e5",  # Indigo
-    "#ea580c",  # Deep Orange
+    "#0969da",  # Primer Blue
+    "#1a7f37",  # Primer Green
+    "#8250df",  # Primer Purple
+    "#bc4c00",  # Rust Orange
+    "#cf222e",  # Crimson Red
+    "#0e7490",  # Deep Cyan
 )
 
 _BUCKET_LABELS = {
@@ -54,15 +52,19 @@ _CITE_RE = re.compile(
 )
 
 
-def _hex_rgb(hex_color: str) -> str:
-    h = hex_color.lstrip("#")
-    if len(h) == 6:
-        return f"{int(h[0:2], 16)}, {int(h[2:4], 16)}, {int(h[4:6], 16)}"
-    return "37, 99, 235"
+def _safe_json(obj: Any) -> str:
+    """序列化内嵌 JSON 并转义尖括号与行分隔符，杜绝脚本注入及意外 HTML 标签子串。"""
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _format_answer_html(text: str | None) -> Markup:
-    """安全转义答案文本，并将出处引用（如《fin_report_2025.pdf》第 2 页）高亮为页码胶囊。"""
+    """安全转义答案文本，并将出处引用（如《fin_report_2025.pdf》第 2 页）高亮为页码标签。"""
     safe_str = str(escape(text or "（空）"))
 
     def _repl(m: re.Match[str]) -> str:
@@ -104,160 +106,150 @@ _TEMPLATE = """\
 </script>
 <style>
   :root, [data-theme="light"] {
-    --bg: #f5f7fb;
-    --bg-mesh-1: rgba(37, 99, 235, 0.06);
-    --bg-mesh-2: rgba(5, 150, 105, 0.05);
+    --bg: #f6f8fa;
     --surface: #ffffff;
-    --surface-subtle: #f8fafc;
-    --surface-hover: #f1f5f9;
-    --surface-glass: rgba(255, 255, 255, 0.84);
-    --border: #e2e8f0;
-    --border-strong: #cbd5e1;
-    --ink: #0f172a;
-    --ink-2: #334155;
-    --muted: #64748b;
-    --ring: rgba(37, 99, 235, 0.22);
-    --accent: #2563eb;
-    --accent-soft: rgba(37, 99, 235, 0.10);
-    --ok: #059669;
-    --ok-bg: rgba(5, 150, 105, 0.11);
-    --ok-border: rgba(5, 150, 105, 0.28);
-    --warn: #d97706;
-    --warn-bg: rgba(217, 119, 6, 0.12);
-    --warn-border: rgba(217, 119, 6, 0.30);
-    --bad: #dc2626;
-    --bad-bg: rgba(220, 38, 38, 0.10);
-    --bad-border: rgba(220, 38, 38, 0.28);
-    --purple: #7c3aed;
-    --purple-bg: rgba(124, 58, 237, 0.11);
-    --purple-border: rgba(124, 58, 237, 0.28);
-    --chart-grid: #e2e8f0;
-    --chart-axis: #94a3b8;
-    --chart-sweet: rgba(5, 150, 105, 0.065);
-    --chart-sweet-stroke: rgba(5, 150, 105, 0.28);
-    --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
-    --shadow-sm: 0 2px 8px -2px rgba(15, 23, 42, 0.06), 0 1px 3px rgba(15, 23, 42, 0.04);
-    --shadow-md: 0 12px 28px -6px rgba(15, 23, 42, 0.08), 0 4px 10px -2px rgba(15, 23, 42, 0.04);
-    --shadow-lg: 0 20px 42px -10px rgba(15, 23, 42, 0.16);
-    --win-card-bg: rgba(5, 150, 105, 0.045);
-    --bad-card-bg: rgba(220, 38, 38, 0.04);
-    --cite-bg: rgba(37, 99, 235, 0.08);
-    --cite-border: rgba(37, 99, 235, 0.24);
-    --cite-ink: #1d4ed8;
+    --surface-subtle: #f6f8fa;
+    --surface-hover: #f3f4f6;
+    --border: #d0d7de;
+    --border-subtle: #eaeef2;
+    --border-strong: #afb8c1;
+    --ink: #1f2328;
+    --ink-2: #424a53;
+    --muted: #656d76;
+    --ring: rgba(9, 105, 218, 0.22);
+    --accent: #0969da;
+    --accent-soft: rgba(9, 105, 218, 0.08);
+    --accent-border: rgba(9, 105, 218, 0.28);
+    --ok: #1a7f37;
+    --ok-bg: rgba(26, 127, 55, 0.09);
+    --ok-border: rgba(26, 127, 55, 0.28);
+    --warn: #9a6700;
+    --warn-bg: rgba(154, 103, 0, 0.09);
+    --warn-border: rgba(154, 103, 0, 0.28);
+    --bad: #cf222e;
+    --bad-bg: rgba(207, 34, 46, 0.08);
+    --bad-border: rgba(207, 34, 46, 0.28);
+    --purple: #8250df;
+    --purple-bg: rgba(130, 80, 223, 0.08);
+    --purple-border: rgba(130, 80, 223, 0.28);
+    --chart-grid: #eaeef2;
+    --chart-axis: #8c959f;
+    --chart-sweet: rgba(26, 127, 55, 0.05);
+    --chart-sweet-stroke: rgba(26, 127, 55, 0.30);
+    --shadow: 0 1px 2px rgba(27, 31, 36, 0.04);
+    --shadow-float: 0 6px 18px rgba(27, 31, 36, 0.12);
+    --win-card-bg: rgba(26, 127, 55, 0.035);
+    --bad-card-bg: rgba(207, 34, 46, 0.035);
+    --cite-bg: rgba(9, 105, 218, 0.07);
+    --cite-border: rgba(9, 105, 218, 0.24);
+    --cite-ink: #0969da;
   }
 
   [data-theme="dark"] {
-    --bg: #090d16;
-    --bg-mesh-1: rgba(59, 130, 246, 0.10);
-    --bg-mesh-2: rgba(16, 185, 129, 0.07);
-    --surface: #111827;
-    --surface-subtle: #162032;
-    --surface-hover: #1e293b;
-    --surface-glass: rgba(15, 22, 36, 0.82);
-    --border: #1f2b3e;
-    --border-strong: #334155;
-    --ink: #f1f5f9;
-    --ink-2: #cbd5e1;
-    --muted: #94a3b8;
-    --ring: rgba(59, 130, 246, 0.36);
-    --accent: #3b82f6;
-    --accent-soft: rgba(59, 130, 246, 0.16);
-    --ok: #34d399;
-    --ok-bg: rgba(16, 185, 129, 0.15);
-    --ok-border: rgba(52, 211, 153, 0.32);
-    --warn: #fbbf24;
-    --warn-bg: rgba(245, 158, 11, 0.16);
-    --warn-border: rgba(251, 191, 36, 0.32);
-    --bad: #f87171;
-    --bad-bg: rgba(239, 68, 68, 0.16);
-    --bad-border: rgba(248, 113, 113, 0.32);
-    --purple: #a78bfa;
-    --purple-bg: rgba(139, 92, 246, 0.18);
-    --purple-border: rgba(167, 139, 250, 0.32);
-    --chart-grid: #1e293b;
-    --chart-axis: #64748b;
-    --chart-sweet: rgba(16, 185, 129, 0.09);
-    --chart-sweet-stroke: rgba(52, 211, 153, 0.32);
-    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
-    --shadow-sm: 0 4px 12px rgba(0, 0, 0, 0.38);
-    --shadow-md: 0 14px 32px rgba(0, 0, 0, 0.48);
-    --shadow-lg: 0 24px 48px rgba(0, 0, 0, 0.65);
-    --win-card-bg: rgba(16, 185, 129, 0.07);
-    --bad-card-bg: rgba(239, 68, 68, 0.065);
-    --cite-bg: rgba(59, 130, 246, 0.16);
-    --cite-border: rgba(96, 165, 250, 0.32);
-    --cite-ink: #93c5fd;
+    --bg: #0d1117;
+    --surface: #161b22;
+    --surface-subtle: #0d1117;
+    --surface-hover: #1f242c;
+    --border: #30363d;
+    --border-subtle: #21262d;
+    --border-strong: #484f58;
+    --ink: #e6edf3;
+    --ink-2: #b1bac4;
+    --muted: #7d8590;
+    --ring: rgba(47, 129, 247, 0.32);
+    --accent: #2f81f7;
+    --accent-soft: rgba(47, 129, 247, 0.14);
+    --accent-border: rgba(47, 129, 247, 0.38);
+    --ok: #3fb950;
+    --ok-bg: rgba(63, 185, 80, 0.13);
+    --ok-border: rgba(63, 185, 80, 0.35);
+    --warn: #d29922;
+    --warn-bg: rgba(210, 153, 34, 0.13);
+    --warn-border: rgba(210, 153, 34, 0.35);
+    --bad: #f85149;
+    --bad-bg: rgba(248, 81, 73, 0.13);
+    --bad-border: rgba(248, 81, 73, 0.35);
+    --purple: #a371f7;
+    --purple-bg: rgba(163, 113, 247, 0.13);
+    --purple-border: rgba(163, 113, 247, 0.35);
+    --chart-grid: #21262d;
+    --chart-axis: #6e7681;
+    --chart-sweet: rgba(63, 185, 80, 0.07);
+    --chart-sweet-stroke: rgba(63, 185, 80, 0.32);
+    --shadow: 0 1px 2px rgba(1, 4, 9, 0.32);
+    --shadow-float: 0 8px 24px rgba(1, 4, 9, 0.68);
+    --win-card-bg: rgba(63, 185, 80, 0.06);
+    --bad-card-bg: rgba(248, 81, 73, 0.06);
+    --cite-bg: rgba(47, 129, 247, 0.14);
+    --cite-border: rgba(47, 129, 247, 0.35);
+    --cite-ink: #58a6ff;
   }
 
   * { box-sizing: border-box; }
   html { scroll-behavior: smooth; }
   body {
-    font: 14px/1.6 "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font: 13.5px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     font-variant-numeric: tabular-nums;
     color: var(--ink);
     margin: 0;
     background-color: var(--bg);
-    background-image:
-      radial-gradient(900px 420px at 12% -6%, var(--bg-mesh-1), transparent 70%),
-      radial-gradient(820px 380px at 88% -4%, var(--bg-mesh-2), transparent 70%);
-    background-attachment: fixed;
-    transition: background-color 0.2s ease, color 0.2s ease;
   }
   code, pre, .mono {
-    font-family: "JetBrains Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
     font-variant-numeric: tabular-nums;
   }
 
-  /* Sticky Glass Topbar */
+  /* Top Navigation Bar */
   .topbar {
     position: sticky;
     top: 0;
     z-index: 90;
-    backdrop-filter: blur(14px) saturate(165%);
-    -webkit-backdrop-filter: blur(14px) saturate(165%);
-    background: var(--surface-glass);
+    background: var(--surface);
     border-bottom: 1px solid var(--border);
   }
   .topbar-inner {
     max-width: 1280px;
     margin: 0 auto;
-    padding: 10px 24px;
+    padding: 8px 20px;
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 10px;
     flex-wrap: wrap;
   }
   .brand {
     display: inline-flex;
     align-items: center;
-    gap: 9px;
-    font-weight: 750;
-    font-size: 15px;
-    letter-spacing: -0.02em;
+    gap: 8px;
+    font-weight: 650;
+    font-size: 14px;
     color: var(--ink);
     text-decoration: none;
   }
   .brand-mark {
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    background: linear-gradient(135deg, #2563eb 0%, #059669 100%);
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    background: var(--ink);
+    color: var(--surface);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    color: #fff;
-    box-shadow: 0 3px 10px rgba(37, 99, 235, 0.28);
     flex-shrink: 0;
+  }
+  .crumb-sep {
+    color: var(--border-strong);
+    font-size: 13px;
+    user-select: none;
   }
   .meta-chip {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 3px 9px;
-    border-radius: 999px;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 5px;
     font-size: 11.5px;
     background: var(--surface-subtle);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-subtle);
     color: var(--muted);
     max-width: 240px;
     overflow: hidden;
@@ -267,7 +259,7 @@ _TEMPLATE = """\
   .topnav {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 2px;
     margin-left: auto;
     flex-wrap: wrap;
   }
@@ -275,44 +267,62 @@ _TEMPLATE = """\
     color: var(--ink-2);
     text-decoration: none;
     font-size: 12.5px;
-    font-weight: 550;
-    padding: 5px 10px;
-    border-radius: 7px;
-    transition: background 0.14s, color 0.14s;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: 5px;
+    transition: background 0.12s, color 0.12s;
   }
   .topnav a:hover {
     background: var(--surface-hover);
-    color: var(--accent);
+    color: var(--ink);
   }
-  .theme-btn {
+  .top-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .action-btn {
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--ink);
-    padding: 5px 11px;
-    border-radius: 999px;
+    padding: 4px 10px;
+    border-radius: 6px;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 550;
+    line-height: 1.4;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    box-shadow: var(--shadow-xs);
-    transition: border-color 0.15s, background 0.15s, transform 0.1s;
+    box-shadow: var(--shadow);
+    transition: border-color 0.12s, background 0.12s;
   }
-  .theme-btn:hover {
-    border-color: var(--accent);
+  .action-btn:hover {
+    border-color: var(--border-strong);
     background: var(--surface-hover);
   }
+  .action-btn-primary {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .action-btn-primary:hover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  [data-theme="light"] .icon-sun { display: none; }
+  [data-theme="dark"] .icon-moon { display: none; }
 
   main {
     max-width: 1280px;
     margin: 0 auto;
-    padding: 24px 24px 88px;
+    padding: 20px 20px 72px;
   }
 
   section.sec-block {
-    scroll-margin-top: 68px;
-    margin-top: 34px;
+    scroll-margin-top: 56px;
+    margin-top: 28px;
   }
   section.sec-block:first-child {
     margin-top: 0;
@@ -323,123 +333,106 @@ _TEMPLATE = """\
     align-items: baseline;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 10px;
-    margin: 0 0 14px;
+    gap: 8px;
+    margin: 0 0 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
   }
   h2 {
-    font-size: 18px;
-    font-weight: 720;
-    letter-spacing: -0.015em;
+    font-size: 16px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
     margin: 0;
-    display: flex;
-    align-items: center;
-    gap: 9px;
     color: var(--ink);
   }
-  h2::before {
-    content: "";
-    display: inline-block;
-    width: 4px;
-    height: 18px;
-    border-radius: 999px;
-    background: linear-gradient(180deg, #2563eb 0%, #059669 100%);
-  }
-  .meta { color: var(--muted); font-size: 12.5px; }
+  .meta { color: var(--muted); font-size: 12px; }
 
-  /* Hero Banner & Executive Grid */
+  /* Compact Engineering Report Header */
   header.hero {
-    position: relative;
-    overflow: hidden;
-    background: linear-gradient(135deg, #0b1324 0%, #112548 54%, #1d4ed8 100%);
-    color: #f8fafc;
-    padding: 26px 30px 24px;
-    border-radius: 16px;
-    box-shadow: 0 16px 38px -10px rgba(15, 23, 42, 0.32);
-    border: 1px solid rgba(255, 255, 255, 0.10);
-  }
-  header.hero::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background:
-      radial-gradient(500px 220px at 88% 15%, rgba(56, 189, 248, 0.22), transparent 70%),
-      radial-gradient(360px 200px at 18% 100%, rgba(16, 185, 129, 0.16), transparent 70%);
-    pointer-events: none;
+    background: var(--surface);
+    color: var(--ink);
+    padding: 16px 20px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent);
+    box-shadow: var(--shadow);
   }
   .hero-top {
-    position: relative;
-    z-index: 1;
     display: flex;
     justify-content: space-between;
     align-items: flex-start;
-    gap: 18px;
+    gap: 16px;
     flex-wrap: wrap;
   }
-  .hero-eyebrow {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    font-weight: 650;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: #93c5fd;
-    background: rgba(37, 99, 235, 0.28);
-    border: 1px solid rgba(147, 197, 253, 0.28);
-    padding: 3px 10px;
-    border-radius: 999px;
-    margin-bottom: 8px;
-  }
   header.hero h1 {
-    font-size: 25px;
-    font-weight: 780;
+    font-size: 20px;
+    font-weight: 650;
     margin: 0 0 6px;
-    letter-spacing: -0.02em;
-    color: #ffffff;
+    letter-spacing: -0.015em;
+    color: var(--ink);
   }
   header.hero .hero-meta {
-    color: rgba(241, 245, 249, 0.82);
-    font-size: 12.5px;
+    color: var(--muted);
+    font-size: 12px;
     margin: 0;
     display: flex;
     flex-wrap: wrap;
-    gap: 8px 14px;
+    gap: 6px 14px;
     align-items: center;
   }
+  header.hero .hero-meta code {
+    color: var(--ink-2);
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 11.5px;
+  }
+  .hero-best {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 11px;
+    border-radius: 6px;
+    background: var(--ok-bg);
+    border: 1px solid var(--ok-border);
+    color: var(--ok);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
   .hero-pipes {
-    position: relative;
-    z-index: 1;
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 16px;
-    padding-top: 14px;
-    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-subtle);
   }
   .hero-pipe-pill {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 6px 12px;
-    border-radius: 10px;
-    background: rgba(15, 23, 42, 0.46);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    font-size: 12.5px;
-    color: #f8fafc;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: var(--surface-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: 12px;
+    color: var(--ink);
   }
   .pipe-dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 999px;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
     display: inline-block;
     flex-shrink: 0;
   }
 
   .exec-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(340px, 1fr);
-    gap: 18px;
-    margin-top: 18px;
+    grid-template-columns: minmax(0, 1.35fr) minmax(330px, 1fr);
+    gap: 14px;
+    margin-top: 14px;
     align-items: stretch;
   }
   @media (max-width: 980px) {
@@ -449,29 +442,26 @@ _TEMPLATE = """\
 
   .kpi-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
     gap: 10px;
   }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 13px 15px;
-    box-shadow: var(--shadow-sm);
+    border-radius: 6px;
+    padding: 11px 14px;
+    box-shadow: var(--shadow);
   }
   .card .k {
     color: var(--muted);
     font-size: 11.5px;
     font-weight: 550;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
   }
   .card .v {
-    font-size: 20px;
-    font-weight: 740;
-    margin-top: 4px;
-    letter-spacing: -0.02em;
+    font-size: 18px;
+    font-weight: 650;
+    margin-top: 3px;
+    letter-spacing: -0.015em;
     color: var(--ink);
   }
   .card .sub {
@@ -481,68 +471,58 @@ _TEMPLATE = """\
   }
 
   .domain-section-title {
-    font-size: 13px;
-    font-weight: 680;
+    font-size: 12.5px;
+    font-weight: 650;
     color: var(--ink-2);
-    margin: 16px 0 9px;
+    margin: 14px 0 8px;
     display: flex;
     align-items: center;
     justify-content: space-between;
   }
   .domain-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
     gap: 10px;
   }
   .domain-card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 13px 15px;
-    box-shadow: var(--shadow-xs);
+    border-radius: 6px;
+    padding: 11px 13px;
+    box-shadow: var(--shadow);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     gap: 8px;
-    transition: border-color 0.15s, box-shadow 0.15s;
-  }
-  .domain-card:hover {
-    border-color: var(--border-strong);
-    box-shadow: var(--shadow-sm);
   }
   .domain-card .d-title {
-    font-weight: 700;
-    font-size: 13.5px;
+    font-weight: 650;
+    font-size: 13px;
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 6px;
   }
   .domain-card .d-body {
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--ink-2);
     line-height: 1.5;
   }
   .domain-rx {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
     font-size: 11.5px;
-    font-weight: 600;
-    color: var(--accent);
-    background: var(--accent-soft);
-    padding: 3px 8px;
-    border-radius: 6px;
-    align-self: flex-start;
+    font-weight: 550;
+    color: var(--ink-2);
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   /* Radar Card */
   .radar-card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 16px 18px;
-    box-shadow: var(--shadow-sm);
+    border-radius: 6px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -555,8 +535,8 @@ _TEMPLATE = """\
   }
   .radar-head h3 {
     margin: 0;
-    font-size: 14.5px;
-    font-weight: 700;
+    font-size: 13.5px;
+    font-weight: 650;
     color: var(--ink);
   }
   .radar-legend {
@@ -569,15 +549,15 @@ _TEMPLATE = """\
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 4px 9px;
-    border-radius: 999px;
+    padding: 3px 8px;
+    border-radius: 5px;
     border: 1px solid var(--border);
     background: var(--surface-subtle);
     font-size: 11.5px;
-    font-weight: 600;
+    font-weight: 550;
     color: var(--ink-2);
     cursor: pointer;
-    transition: border-color 0.15s, background 0.15s;
+    transition: border-color 0.12s, background 0.12s;
   }
   .radar-leg-item:hover, .radar-leg-item.active {
     border-color: var(--accent);
@@ -585,7 +565,7 @@ _TEMPLATE = """\
     color: var(--ink);
   }
   .radar-poly {
-    transition: fill-opacity 0.18s ease, stroke-width 0.18s ease, opacity 0.18s ease;
+    transition: fill-opacity 0.15s ease, stroke-width 0.15s ease, opacity 0.15s ease;
   }
 
   /* Badges */
@@ -593,36 +573,36 @@ _TEMPLATE = """\
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    font-size: 11.5px;
-    font-weight: 650;
-    line-height: 1.4;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.45;
     border: 1px solid transparent;
     white-space: nowrap;
   }
   .badge-ok { background: var(--ok-bg); color: var(--ok); border-color: var(--ok-border); }
   .badge-warn { background: var(--warn-bg); color: var(--warn); border-color: var(--warn-border); }
   .badge-bad { background: var(--bad-bg); color: var(--bad); border-color: var(--bad-border); }
-  .badge-info { background: var(--accent-soft); color: var(--accent); border-color: rgba(37, 99, 235, 0.24); }
+  .badge-info { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
   .badge-purple { background: var(--purple-bg); color: var(--purple); border-color: var(--purple-border); }
+  .badge-neutral { background: var(--surface-subtle); color: var(--muted); border-color: var(--border); }
 
   .warn {
     background: var(--warn-bg);
     border: 1px solid var(--warn-border);
-    padding: 9px 14px;
-    border-radius: 10px;
-    margin: 12px 0 0;
-    font-size: 12.5px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    margin: 10px 0 0;
+    font-size: 12px;
     color: var(--warn);
-    font-weight: 550;
   }
 
-  /* Modernized Matrix Tables */
+  /* Matrix Tables */
   .matrix-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
-    gap: 14px;
+    gap: 12px;
   }
   .matrix-grid.single-focus {
     grid-template-columns: 1fr;
@@ -633,12 +613,12 @@ _TEMPLATE = """\
   .matrix-card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
+    border-radius: 6px;
     overflow: hidden;
-    box-shadow: var(--shadow-sm);
+    box-shadow: var(--shadow);
   }
   .matrix-card-head {
-    padding: 11px 16px;
+    padding: 9px 14px;
     background: var(--surface-subtle);
     border-bottom: 1px solid var(--border);
     display: flex;
@@ -647,12 +627,9 @@ _TEMPLATE = """\
     gap: 8px;
   }
   .matrix-card-title {
-    font-weight: 700;
-    font-size: 13.5px;
+    font-weight: 650;
+    font-size: 13px;
     color: var(--ink);
-    display: flex;
-    align-items: center;
-    gap: 7px;
   }
   .table-scroll {
     overflow-x: auto;
@@ -661,19 +638,24 @@ _TEMPLATE = """\
     border-collapse: collapse;
     width: 100%;
     background: var(--surface);
-    font-size: 12.8px;
+    font-size: 12.5px;
   }
   th, td {
-    border-bottom: 1px solid var(--border);
-    padding: 9px 11px;
+    border-bottom: 1px solid var(--border-subtle);
+    padding: 8px 11px;
     text-align: right;
   }
   tr:last-child td { border-bottom: none; }
   th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  #sec-matrix .matrix-grid:not(.single-focus) th:first-child,
+  #sec-matrix .matrix-grid:not(.single-focus) td:first-child { display: none; }
+  #sec-matrix .matrix-grid:not(.single-focus) th,
+  #sec-matrix .matrix-grid:not(.single-focus) td { padding: 7px 9px; }
   th {
     background: var(--surface-subtle);
-    font-weight: 640;
-    font-size: 11.8px;
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+    font-size: 11.5px;
     color: var(--muted);
     white-space: nowrap;
   }
@@ -685,12 +667,10 @@ _TEMPLATE = """\
     white-space: nowrap;
   }
   .metric-cell.is-best .cell-val {
-    font-weight: 760;
+    font-weight: 700;
     color: var(--ink);
   }
   .cell-inner {
-    position: relative;
-    z-index: 1;
     display: inline-flex;
     align-items: center;
     justify-content: flex-end;
@@ -699,23 +679,23 @@ _TEMPLATE = """\
   .cell-bar {
     display: block;
     height: 3px;
-    border-radius: 999px;
-    background: var(--border);
-    margin-top: 4px;
+    border-radius: 2px;
+    background: var(--border-subtle);
+    margin-top: 3px;
     overflow: hidden;
   }
   .cell-bar > i {
     display: block;
     height: 100%;
-    border-radius: 999px;
+    border-radius: 2px;
   }
   .delta-pill {
     display: inline-flex;
     align-items: center;
-    padding: 1px 6px;
-    border-radius: 999px;
+    padding: 0 5px;
+    border-radius: 4px;
     font-size: 11px;
-    font-weight: 680;
+    font-weight: 600;
   }
   .delta-up, .up .delta-pill {
     background: var(--ok-bg);
@@ -730,11 +710,11 @@ _TEMPLATE = """\
   .delta-neutral {
     background: var(--surface-subtle);
     color: var(--muted);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-subtle);
   }
   .base-tag {
     font-size: 10.5px;
-    padding: 1px 5px;
+    padding: 0 5px;
     border-radius: 4px;
     background: var(--surface-subtle);
     border: 1px solid var(--border);
@@ -747,18 +727,18 @@ _TEMPLATE = """\
   .failure-card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 18px 20px;
-    box-shadow: var(--shadow-sm);
-    margin-bottom: 16px;
+    border-radius: 6px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+    margin-bottom: 14px;
   }
   .fail-row {
     display: grid;
-    grid-template-columns: 130px minmax(0, 1fr) 215px;
-    gap: 14px;
+    grid-template-columns: 125px minmax(0, 1fr) 250px;
+    gap: 12px;
     align-items: center;
-    padding: 9px 0;
-    border-bottom: 1px dashed var(--border);
+    padding: 7px 0;
+    border-bottom: 1px solid var(--border-subtle);
   }
   .fail-row:last-of-type { border-bottom: none; }
   @media (max-width: 780px) {
@@ -767,47 +747,42 @@ _TEMPLATE = """\
   .fail-pipe {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-weight: 680;
-    font-size: 13px;
+    gap: 7px;
+    font-weight: 600;
+    font-size: 12.5px;
     color: var(--ink);
   }
   .fail-track {
     display: flex;
     width: 100%;
-    height: 26px;
-    border-radius: 999px;
+    height: 22px;
+    border-radius: 4px;
     overflow: hidden;
     background: var(--surface-subtle);
     border: 1px solid var(--border);
-    padding: 2px;
-    gap: 2px;
+    gap: 1px;
   }
   .fail-seg {
     height: 100%;
-    border-radius: 999px;
     display: flex;
     align-items: center;
     justify-content: center;
     color: #ffffff;
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 650;
     cursor: pointer;
-    transition: filter 0.14s, transform 0.14s;
     overflow: hidden;
     white-space: nowrap;
+    transition: opacity 0.12s;
   }
-  .fail-seg:hover {
-    filter: brightness(1.1);
-  }
+  .fail-seg:hover { opacity: 0.88; }
   .rx-tag {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 11px;
-    border-radius: 8px;
-    font-size: 12px;
-    font-weight: 660;
+    padding: 3px 9px;
+    border-radius: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
     justify-self: start;
   }
   .rx-bad { background: var(--bad-bg); color: var(--bad); border: 1px solid var(--bad-border); }
@@ -819,10 +794,10 @@ _TEMPLATE = """\
     display: flex;
     flex-wrap: wrap;
     gap: 14px;
-    margin-top: 12px;
-    padding-top: 10px;
-    border-top: 1px solid var(--border);
-    font-size: 12px;
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px;
     color: var(--muted);
   }
   .legend-item {
@@ -831,9 +806,9 @@ _TEMPLATE = """\
     gap: 6px;
   }
   .legend-swatch {
-    width: 10px;
-    height: 10px;
-    border-radius: 3px;
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
     display: inline-block;
   }
 
@@ -841,7 +816,7 @@ _TEMPLATE = """\
   .chart-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
-    gap: 16px;
+    gap: 14px;
   }
   @media (max-width: 600px) {
     .chart-grid { grid-template-columns: 1fr; }
@@ -849,13 +824,13 @@ _TEMPLATE = """\
   .chart-box {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 16px 18px;
-    box-shadow: var(--shadow-sm);
+    border-radius: 6px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
   }
   .chart-box h3 {
-    font-size: 14.5px;
-    font-weight: 700;
+    font-size: 13.5px;
+    font-weight: 650;
     margin: 0 0 10px;
     color: var(--ink);
     display: flex;
@@ -865,22 +840,21 @@ _TEMPLATE = """\
   }
   .rd-tip-node {
     cursor: pointer;
-    transition: r 0.14s ease, stroke-width 0.14s ease;
   }
 
-  /* Enterprise TCO Calculator */
+  /* Compact Production TCO Calculator */
   .tco-panel {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 20px 22px;
-    box-shadow: var(--shadow-sm);
-    margin-bottom: 16px;
+    border-radius: 6px;
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+    margin-bottom: 14px;
   }
   .tco-grid {
     display: grid;
-    grid-template-columns: minmax(280px, 0.9fr) minmax(0, 1.4fr);
-    gap: 22px;
+    grid-template-columns: minmax(270px, 0.85fr) minmax(0, 1.45fr);
+    gap: 18px;
     align-items: start;
   }
   @media (max-width: 860px) {
@@ -889,45 +863,46 @@ _TEMPLATE = """\
   .tco-controls {
     background: var(--surface-subtle);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 15px 16px;
+    border-radius: 6px;
+    padding: 13px 14px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
   }
   .slider-group label {
     display: flex;
     justify-content: space-between;
     align-items: baseline;
-    font-size: 12.5px;
-    font-weight: 650;
+    font-size: 12px;
+    font-weight: 600;
     color: var(--ink-2);
-    margin-bottom: 6px;
+    margin-bottom: 4px;
   }
   .slider-val {
-    font-size: 13.5px;
-    font-weight: 750;
+    font-size: 12.5px;
+    font-weight: 650;
     color: var(--accent);
   }
   input[type="range"].rd-slider {
     width: 100%;
     accent-color: var(--accent);
     cursor: pointer;
+    margin: 2px 0;
   }
   .tco-presets {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: 5px;
   }
   .preset-btn {
     border: 1px solid var(--border);
     background: var(--surface);
     color: var(--ink-2);
     font-size: 11.5px;
-    padding: 4px 9px;
-    border-radius: 7px;
+    padding: 3px 8px;
+    border-radius: 5px;
     cursor: pointer;
-    transition: border-color 0.14s, color 0.14s;
+    transition: border-color 0.12s, color 0.12s;
   }
   .preset-btn:hover {
     border-color: var(--accent);
@@ -936,19 +911,17 @@ _TEMPLATE = """\
   .tco-bars {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 6px;
   }
   .tco-row {
     border: 1px solid var(--border);
-    border-radius: 11px;
-    padding: 11px 14px;
+    border-radius: 6px;
+    padding: 8px 12px;
     background: var(--surface);
-    transition: border-color 0.16s, box-shadow 0.16s;
   }
   .tco-row.tco-winner {
     border-color: var(--ok-border);
     background: var(--win-card-bg);
-    box-shadow: var(--shadow-xs);
   }
   .tco-row-head {
     display: flex;
@@ -956,154 +929,154 @@ _TEMPLATE = """\
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-    margin-bottom: 7px;
+    margin-bottom: 5px;
+    font-size: 12.5px;
   }
   .tco-bar-track {
-    height: 12px;
-    border-radius: 999px;
+    height: 7px;
+    border-radius: 3px;
     background: var(--surface-subtle);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-subtle);
     display: flex;
     overflow: hidden;
   }
   .tco-seg-idx {
     height: 100%;
-    background: #64748b;
-    transition: width 0.2s ease;
+    background: var(--muted);
+    transition: width 0.18s ease;
   }
   .tco-seg-q {
     height: 100%;
-    transition: width 0.2s ease;
+    transition: width 0.18s ease;
   }
   .tco-row-foot {
     display: flex;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 6px;
-    font-size: 11.8px;
+    margin-top: 4px;
+    font-size: 11.5px;
     color: var(--muted);
   }
 
-  /* Toolbar & Pills */
+  /* Toolbar & Filter Buttons */
   .toolbar {
     display: flex;
     flex-wrap: wrap;
-    gap: 7px;
+    gap: 6px;
     align-items: center;
-    margin: 12px 0 14px;
+    margin: 10px 0 12px;
     background: var(--surface);
     border: 1px solid var(--border);
-    padding: 10px 14px;
-    border-radius: 12px;
-    box-shadow: var(--shadow-xs);
+    padding: 8px 12px;
+    border-radius: 6px;
+    box-shadow: var(--shadow);
   }
   .pill {
     border: 1px solid var(--border);
     background: var(--surface-subtle);
     color: var(--ink-2);
-    padding: 5px 11px;
-    border-radius: 999px;
-    font-size: 12.2px;
-    font-weight: 560;
+    padding: 4px 10px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 550;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    transition: all 0.14s;
+    transition: border-color 0.12s, background 0.12s, color 0.12s;
   }
   .pill:hover {
-    border-color: var(--accent);
-    color: var(--accent);
+    border-color: var(--border-strong);
+    color: var(--ink);
   }
   .pill.active {
     background: var(--accent);
     border-color: var(--accent);
     color: #ffffff;
-    font-weight: 650;
+    font-weight: 600;
   }
   .pill-cnt {
     font-size: 11px;
-    padding: 0 6px;
-    border-radius: 999px;
-    background: rgba(100, 116, 139, 0.15);
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(101, 109, 118, 0.14);
     color: inherit;
   }
   .pill.active .pill-cnt {
-    background: rgba(255, 255, 255, 0.24);
+    background: rgba(255, 255, 255, 0.22);
     color: #ffffff;
   }
   .search-input {
     border: 1px solid var(--border);
-    background: var(--surface-subtle);
+    background: var(--surface);
     color: var(--ink);
-    border-radius: 8px;
-    padding: 6px 11px;
-    font-size: 12.5px;
+    border-radius: 5px;
+    padding: 4px 10px;
+    font-size: 12px;
     min-width: 220px;
     margin-left: auto;
     outline: none;
-    transition: border-color 0.15s, box-shadow 0.15s;
   }
   .search-input:focus {
     border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--ring);
-    background: var(--surface);
+    box-shadow: 0 0 0 2px var(--ring);
   }
 
   /* Side-by-Side Badcase Cards */
   .sbs-list {
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
   }
   .sbs-card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 15px 18px;
-    box-shadow: var(--shadow-sm);
+    border-radius: 6px;
+    padding: 13px 16px;
+    box-shadow: var(--shadow);
   }
   .sbs-head {
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
     align-items: center;
-    margin-bottom: 11px;
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--border);
+    margin-bottom: 9px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
   }
   .qid-chip {
     font-size: 11.5px;
-    padding: 2px 7px;
-    border-radius: 6px;
+    padding: 1px 6px;
+    border-radius: 4px;
     background: var(--surface-subtle);
     border: 1px solid var(--border);
     color: var(--ink-2);
   }
   .sbs-q {
-    font-weight: 680;
-    font-size: 14px;
+    font-weight: 650;
+    font-size: 13.5px;
     color: var(--ink);
   }
   .sbs-ref-bar {
     font-size: 12px;
-    color: var(--muted);
+    color: var(--ink-2);
     background: var(--surface-subtle);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 6px 10px;
-    margin-bottom: 11px;
+    border: 1px solid var(--border-subtle);
+    border-left: 3px solid var(--border-strong);
+    border-radius: 4px;
+    padding: 5px 10px;
+    margin-bottom: 10px;
   }
   .sbs-cols {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(255px, 1fr));
-    gap: 11px;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 10px;
   }
   .sbs-col {
     border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 11px 13px;
+    border-radius: 6px;
+    padding: 10px 12px;
     background: var(--surface-subtle);
     font-size: 12.5px;
     display: flex;
@@ -1134,25 +1107,25 @@ _TEMPLATE = """\
     color: var(--muted);
   }
   .ndcg-tag {
-    padding: 1px 6px;
-    border-radius: 5px;
+    padding: 0 5px;
+    border-radius: 4px;
     background: var(--surface);
     border: 1px solid var(--border);
     color: var(--ink-2);
-    font-weight: 620;
+    font-weight: 600;
   }
   .sbs-ans {
     margin: 2px 0;
     color: var(--ink);
     white-space: pre-wrap;
     word-break: break-word;
-    line-height: 1.62;
+    line-height: 1.6;
   }
   .sbs-judge-note {
     margin-top: auto;
     padding-top: 6px;
-    border-top: 1px dashed var(--border);
-    font-size: 11.8px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 11.5px;
     color: var(--muted);
   }
 
@@ -1161,51 +1134,49 @@ _TEMPLATE = """\
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 1px 7px;
+    padding: 0 6px;
     margin: 0 2px;
-    border-radius: 999px;
+    border-radius: 4px;
     background: var(--cite-bg);
     border: 1px solid var(--cite-border);
     color: var(--cite-ink);
     font-size: 11.5px;
-    font-weight: 620;
+    font-weight: 600;
     vertical-align: baseline;
     white-space: nowrap;
   }
   .cite-pg {
     padding-left: 4px;
     border-left: 1px solid var(--cite-border);
-    font-weight: 700;
+    font-weight: 650;
   }
 
-  .verdict-CORRECT { color: var(--ok); font-weight: 700; font-size: 11.8px; }
-  .verdict-PARTIAL { color: var(--warn); font-weight: 700; font-size: 11.8px; }
-  .verdict-INCORRECT, .verdict-UNPARSABLE { color: var(--bad); font-weight: 700; font-size: 11.8px; }
-  .verdict-ABSTAIN { color: var(--purple); font-weight: 700; font-size: 11.8px; }
+  .verdict-CORRECT { color: var(--ok); font-weight: 650; font-size: 11.5px; }
+  .verdict-PARTIAL { color: var(--warn); font-weight: 650; font-size: 11.5px; }
+  .verdict-INCORRECT, .verdict-UNPARSABLE { color: var(--bad); font-weight: 650; font-size: 11.5px; }
+  .verdict-ABSTAIN { color: var(--purple); font-weight: 650; font-size: 11.5px; }
 
   details { margin: 2px 0; }
-  summary { cursor: pointer; font-weight: 560; color: var(--ink); }
+  summary { cursor: pointer; font-weight: 550; color: var(--ink); }
 
-  /* Floating Custom Tooltip */
+  /* Floating Tooltip */
   .rd-tooltip {
     position: fixed;
     z-index: 200;
     pointer-events: none;
-    max-width: 300px;
-    padding: 9px 12px;
-    border-radius: 10px;
-    background: var(--surface-glass);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    max-width: 290px;
+    padding: 8px 11px;
+    border-radius: 6px;
+    background: var(--surface);
     border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-float);
     color: var(--ink);
     font-size: 12px;
-    line-height: 1.48;
+    line-height: 1.45;
   }
   .rd-tooltip-title {
-    font-weight: 720;
-    margin-bottom: 3px;
+    font-weight: 650;
+    margin-bottom: 2px;
     color: var(--ink);
   }
   .rd-tooltip-body {
@@ -1215,12 +1186,54 @@ _TEMPLATE = """\
   .hidden { display: none !important; }
 
   footer {
-    margin-top: 54px;
+    margin-top: 44px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: 11.5px;
     border-top: 1px solid var(--border);
-    padding-top: 16px;
-    line-height: 1.7;
+    padding-top: 14px;
+    line-height: 1.65;
+  }
+
+  /* Clean Print / PDF Export Layout */
+  @media print {
+    :root, [data-theme="dark"], [data-theme="light"] {
+      --bg: #ffffff;
+      --surface: #ffffff;
+      --surface-subtle: #f6f8fa;
+      --border: #d0d7de;
+      --border-subtle: #eaeef2;
+      --border-strong: #afb8c1;
+      --ink: #1f2328;
+      --ink-2: #424a53;
+      --muted: #656d76;
+      --shadow: none;
+    }
+    body {
+      background: #ffffff;
+      color: #1f2328;
+      font-size: 11.5px;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .topbar, .toolbar, .tco-presets, .rd-tooltip {
+      display: none !important;
+    }
+    main {
+      max-width: 100%;
+      padding: 0;
+      margin: 0;
+    }
+    section.sec-block {
+      margin-top: 18px;
+    }
+    header.hero, .card, .domain-card, .radar-card, .matrix-card, .failure-card, .chart-box, .tco-panel, .sbs-card {
+      box-shadow: none !important;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .exec-grid, .chart-grid, .tco-grid {
+      grid-template-columns: 1fr 1fr;
+    }
   }
 </style>
 </head>
@@ -1230,25 +1243,45 @@ _TEMPLATE = """\
   <div class="topbar-inner">
     <a class="brand" href="#sec-hero">
       <span class="brand-mark" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
           <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
         </svg>
       </span>
       <span>RAGDoctor</span>
     </a>
+    <span class="crumb-sep">/</span>
     <span class="meta-chip mono" title="{{ run_dir }}">{{ run_dir }}</span>
     <span class="meta-chip">{% if judge %}judge={{ judge.model }}{% else %}judge=未启用{% endif %}</span>
     <div class="topnav">
-      <a href="#sec-hero">核心结论</a>
-      <a href="#sec-matrix">雷达与分域矩阵</a>
-      <a href="#sec-charts">失败归因与帕累托</a>
-      <a href="#sec-tco">TCO 投产测算</a>
-      <a href="#sec-badcase">Badcase 诊断台</a>
+      <a href="#sec-hero">概览与雷达</a>
+      <a href="#sec-matrix">分域矩阵</a>
+      <a href="#sec-charts">归因与曲线</a>
+      <a href="#sec-tco">TCO 测算</a>
+      <a href="#sec-badcase">逐题诊断</a>
     </div>
-    <button type="button" class="theme-btn" id="rd-theme-btn" onclick="rdToggleTheme()" title="切换深浅色外观">
-      <span id="rd-theme-icon">🌙</span>
-      <span id="rd-theme-label">深色</span>
-    </button>
+    <div class="top-actions">
+      <button type="button" class="action-btn action-btn-primary" onclick="rdExportCsv()" title="导出全部逐题评测明细为 UTF-8 BOM CSV（Excel 双击直接打开不乱码）">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M8 2v8.5M4.5 7.5L8 11l3.5-3.5M2.5 13.5h11"/>
+        </svg>
+        <span>导出 CSV 明细</span>
+      </button>
+      <button type="button" class="action-btn" onclick="window.print()" title="打印当前报告或另存为 PDF 附件">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 6V2h8v4M4 12H2.5A1.5 1.5 0 0 1 1 10.5v-3A1.5 1.5 0 0 1 2.5 6h11A1.5 1.5 0 0 1 15 7.5v3a1.5 1.5 0 0 1-1.5 1.5H12M4 10h8v4H4z"/>
+        </svg>
+        <span>打印 / 导出 PDF</span>
+      </button>
+      <button type="button" class="action-btn" id="rd-theme-btn" onclick="rdToggleTheme()" title="切换浅色或深色界面外观">
+        <svg class="icon-moon" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13.5 9.8A5.8 5.8 0 0 1 6.2 2.5a5.8 5.8 0 1 0 7.3 7.3Z"/>
+        </svg>
+        <svg class="icon-sun" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M3.4 12.6l1.3-1.3M11.3 4.7l1.3-1.3"/>
+        </svg>
+        <span id="rd-theme-label">深色外观</span>
+      </button>
+    </div>
   </div>
 </nav>
 
@@ -1257,19 +1290,18 @@ _TEMPLATE = """\
     <header class="hero">
       <div class="hero-top">
         <div>
-          <div class="hero-eyebrow">RAG Diagnostic &amp; Selection Benchmark</div>
           <h1>RAGDoctor 分域体检报告</h1>
           <p class="hero-meta">
-            <span>实验目录：<code style="color:#fff">{{ run_dir }}</code></span>
-            <span>· {{ manifest.created_at }}</span>
-            <span>· ragdoctor {{ manifest.ragdoctor_version }} @ {{ manifest.git_commit }}{% if manifest.git_dirty %}（dirty）{% endif %}</span>
-            <span>· {% if judge %}跨家族 Judge：<b>{{ judge.model }}</b> ({{ judge.correctness_prompt_version }}){% else %}跨家族 judge=未启用（仅检索与成本）{% endif %}</span>
+            <span>实验目录：<code>{{ run_dir }}</code></span>
+            <span>运行时间：{{ manifest.created_at }}</span>
+            <span>版本：<code>ragdoctor {{ manifest.ragdoctor_version }} @ {{ manifest.git_commit }}{% if manifest.git_dirty %} (dirty){% endif %}</code></span>
+            <span>{% if judge %}跨家族 Judge：<b>{{ judge.model }}</b> ({{ judge.correctness_prompt_version }}){% else %}跨家族 judge=未启用（仅检索与成本）{% endif %}</span>
           </p>
         </div>
         {% if best_overall %}
-        <div class="hero-pipe-pill" style="border-color:rgba(52,211,153,0.45);background:rgba(5,150,105,0.22)">
-          <span>🏆 综合领跑：<b>{{ best_overall.name }}</b></span>
-          <span style="opacity:0.9">({{ best_overall.metric }} {{ best_overall.score_str }})</span>
+        <div class="hero-best">
+          <span>综合最优：<b>{{ best_overall.name }}</b></span>
+          <span>({{ best_overall.metric }} {{ best_overall.score_str }})</span>
         </div>
         {% endif %}
       </div>
@@ -1279,8 +1311,9 @@ _TEMPLATE = """\
         <div class="hero-pipe-pill">
           <span class="pipe-dot" style="background:{{ p.color }}"></span>
           <b>{{ p.name }}</b>
-          <span style="opacity:0.82">{{ p.headline_label }} {{ p.headline_val }}</span>
-          <span style="opacity:0.68">· ¥{{ p.per_query }}/题</span>
+          <span class="dim">{{ p.headline_label }}</span>
+          <b>{{ p.headline_val }}</b>
+          <span class="dim">· ¥{{ p.per_query }}/题</span>
         </div>
         {% endfor %}
       </div>
@@ -1288,24 +1321,24 @@ _TEMPLATE = """\
     </header>
 
     {% for warning in warnings %}
-    <div class="warn">⚠ {{ warning }}</div>
+    <div class="warn"><b>注意：</b>{{ warning }}</div>
     {% endfor %}
 
     <div class="exec-grid">
       <div>
         <div class="kpi-grid">
           <div class="card">
-            <div class="k"><span>评测题数</span><span>QA</span></div>
+            <div class="k">评测题数</div>
             <div class="v">{{ manifest.qa_count }}</div>
-            <div class="sub">分域对偶样本集</div>
+            <div class="sub">分域评测样本集</div>
           </div>
           <div class="card">
-            <div class="k"><span>参评管线</span><span>Pipelines</span></div>
-            <div class="v" style="font-size:16px">{{ pipelines|join(' / ') }}</div>
-            <div class="sub">共 {{ pipelines|length }} 条候选架构 · 基线 {{ baseline }}</div>
+            <div class="k">参评管线</div>
+            <div class="v" style="font-size:15px">{{ pipelines|join(' / ') }}</div>
+            <div class="sub">共 {{ pipelines|length }} 条候选管线 · 基线 {{ baseline }}</div>
           </div>
           <div class="card">
-            <div class="k"><span>跨家族 Judge</span><span>Judge</span></div>
+            <div class="k">跨家族 Judge</div>
             {% if judge %}
             <div class="v" style="font-size:14.5px">{{ judge.model }}</div>
             <div class="sub">{{ judge.correctness_prompt_version }}</div>
@@ -1315,28 +1348,28 @@ _TEMPLATE = """\
             {% endif %}
           </div>
           <div class="card">
-            <div class="k"><span>预注册主指标</span><span>Primary</span></div>
-            <div class="v" style="font-size:16.5px">{{ main_metric }} ★</div>
+            <div class="k">预注册主指标</div>
+            <div class="v" style="font-size:15.5px">{{ main_metric }} ★</div>
             <div class="sub">检索截断 k = {{ manifest.ks|join(', ') }}</div>
           </div>
         </div>
 
         {% if conclusions %}
         <div class="domain-section-title">
-          <span>结论 · 分域选型建议</span>
-          <span class="meta">基于配对随机化检验 Holm 校正</span>
+          <span>分域选型结论</span>
+          <span class="meta">配对随机化检验（Holm 校正）</span>
         </div>
         <div class="domain-grid">
           {% for c in conclusions %}
           <div class="domain-card">
             <div>
               <div class="d-title">
-                <span>{{ c.icon }} {{ c.label }}</span>
+                <span>{{ c.label }}</span>
                 <span class="badge {{ c.badge_cls }}">{{ c.badge_text }}</span>
               </div>
-              <div class="d-body" style="margin-top:6px">{{ c.body }}</div>
+              <div class="d-body" style="margin-top:5px">{{ c.body }}</div>
             </div>
-            <div class="domain-rx">💡 {{ c.action }}</div>
+            <div class="domain-rx">选型建议：{{ c.action }}</div>
           </div>
           {% endfor %}
         </div>
@@ -1346,24 +1379,24 @@ _TEMPLATE = """\
       <div class="radar-card">
         <div class="radar-head">
           <div>
-            <h3>多维能力五边形雷达图</h3>
+            <h3>五维能力雷达图</h3>
             <div class="meta">顶点口径：{{ radar.subtitle }}</div>
           </div>
-          <span class="badge badge-info">五维覆盖对比</span>
+          <span class="badge badge-neutral">五维覆盖对比</span>
         </div>
-        <svg viewBox="0 0 {{ radar.width }} {{ radar.height }}" style="width:100%;max-width:420px;margin:4px auto 0;display:block">
+        <svg viewBox="0 0 {{ radar.width }} {{ radar.height }}" style="width:100%;max-width:410px;margin:4px auto 0;display:block">
           {% for ring in radar.rings %}
           <polygon points="{{ ring.points }}" fill="none" stroke="var(--chart-grid)" stroke-width="1" {% if not loop.last %}stroke-dasharray="3,3"{% endif %}/>
           {% endfor %}
           {% for axis in radar.axes %}
           <line x1="{{ radar.cx }}" y1="{{ radar.cy }}" x2="{{ axis.x }}" y2="{{ axis.y }}" stroke="var(--chart-grid)" stroke-width="1"/>
-          <text x="{{ axis.lx }}" y="{{ axis.ly }}" font-size="11.8" font-weight="650" text-anchor="{{ axis.anchor }}" fill="var(--ink-2)">{{ axis.label }}</text>
+          <text x="{{ axis.lx }}" y="{{ axis.ly }}" font-size="11.5" font-weight="600" text-anchor="{{ axis.anchor }}" fill="var(--ink-2)">{{ axis.label }}</text>
           {% endfor %}
           {% for s in radar.series %}
           <g class="radar-poly" data-radar-idx="{{ loop.index0 }}">
-            <polygon points="{{ s.poly }}" fill="{{ s.color }}" fill-opacity="0.14" stroke="{{ s.color }}" stroke-width="2.3" stroke-linejoin="round"/>
+            <polygon points="{{ s.poly }}" fill="{{ s.color }}" fill-opacity="0.12" stroke="{{ s.color }}" stroke-width="2" stroke-linejoin="round"/>
             {% for pt in s.dots %}
-            <circle class="rd-tip-node" cx="{{ pt.x }}" cy="{{ pt.y }}" r="4" fill="var(--surface)" stroke="{{ s.color }}" stroke-width="2.2"
+            <circle class="rd-tip-node" cx="{{ pt.x }}" cy="{{ pt.y }}" r="3.6" fill="var(--surface)" stroke="{{ s.color }}" stroke-width="2"
                     data-tip-title="{{ s.name }} · {{ pt.axis }}" data-tip-body="{{ pt.metric_name }}：{{ pt.val_str }}">
               <title>{{ s.name }} · {{ pt.axis }}: {{ pt.val_str }}</title>
             </circle>
@@ -1387,7 +1420,7 @@ _TEMPLATE = """\
   <section id="sec-matrix" class="sec-block">
     <div class="sec-head">
       <h2>分域对比矩阵</h2>
-      <span class="meta">支持指标速切或平铺对照 · 单元格进度条直观反映分域得分高低</span>
+      <span class="meta">支持单指标聚焦或平铺对照 · 单元格进度条反映当前分域相对得分</span>
     </div>
 
     <div class="toolbar" style="margin-top:0">
@@ -1402,7 +1435,7 @@ _TEMPLATE = """\
       <div class="matrix-card" data-mcard="m-{{ loop.index0 }}">
         <div class="matrix-card-head">
           <span class="matrix-card-title">{{ table.label }}</span>
-          <span class="badge {{ 'badge-info' if table.is_main else 'badge-purple' if table.is_cost else '' }}" {% if not table.is_main and not table.is_cost %}style="background:var(--surface);border-color:var(--border);color:var(--muted)"{% endif %}>{{ table.tag }}</span>
+          <span class="badge {{ 'badge-info' if table.is_main else ('badge-purple' if table.is_cost else 'badge-neutral') }}">{{ table.tag }}</span>
         </div>
         <div class="table-scroll">
           <table>
@@ -1435,7 +1468,7 @@ _TEMPLATE = """\
                     {% endif %}
                   </div>
                   {% if cell.bar_pct is not none %}
-                  <span class="cell-bar"><i style="width:{{ cell.bar_pct }}%;background:{{ row.color }};opacity:{{ '0.88' if cell.is_best else '0.45' }}"></i></span>
+                  <span class="cell-bar"><i style="width:{{ cell.bar_pct }}%;background:{{ row.color }};opacity:{{ '0.85' if cell.is_best else '0.42' }}"></i></span>
                   {% endif %}
                 </td>
                 {% endfor %}
@@ -1447,20 +1480,20 @@ _TEMPLATE = """\
       </div>
       {% endfor %}
     </div>
-    <p class="meta" style="margin:10px 0 0">▲ = Holm 校正后显著领先 · ▼ = 显著落后 · 无箭头 = 未检出显著差异；主指标（{{ main_metric }} ★）差值为该管线 − 基线（{{ baseline }}）的绝对百分点，次要指标括号内为探索性差值。</p>
+    <p class="meta" style="margin:8px 0 0">▲ = Holm 校正后显著领先 · ▼ = 显著落后 · 无箭头 = 未检出显著差异；主指标（{{ main_metric }} ★）差值为该管线 − 基线（{{ baseline }}）的绝对百分点，次要指标括号内为探索性差值。</p>
   </section>
 
   <section id="sec-charts" class="sec-block">
     <div class="sec-head">
       <h2>失败归因与检索-成本曲线</h2>
-      <span class="meta">悬浮数据点或分段条可查看诊断明细</span>
+      <span class="meta">悬浮数据点或分段条可查看归因比例与指标明细</span>
     </div>
 
     {% if failure_bars %}
     <div class="failure-card">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-        <strong style="font-size:14.5px">失败归因三分解（1 − 正确率 = 解析丢失 + 排序丢失 + 命中仍答错）</strong>
-        <span class="meta">自动定位管线首要失分环节并开具工程处方</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <strong style="font-size:13.5px">失败归因三分解（1 − 正确率 = 解析丢失 + 排序丢失 + 命中仍答错）</strong>
+        <span class="meta">按失分占比定位首要瓶颈阶段</span>
       </div>
       {% for bar in failure_bars %}
       <div class="fail-row">
@@ -1479,18 +1512,15 @@ _TEMPLATE = """\
           {% endfor %}
         </div>
         <div>
-          <span class="rx-tag {{ bar.rx_cls }}" data-tip-title="工程处方 · {{ bar.pipeline }}" data-tip-body="{{ bar.rx_desc }}">
-            <span>Rx</span>
-            <span>{{ bar.rx_text }}</span>
-          </span>
+          <span class="rx-tag {{ bar.rx_cls }}" data-tip-title="瓶颈归因建议 · {{ bar.pipeline }}" data-tip-body="{{ bar.rx_desc }}">{{ bar.rx_text }}</span>
         </div>
       </div>
       {% endfor %}
       <div class="legend-strip">
-        <span class="legend-item"><i class="legend-swatch" style="background:#059669"></i> 正确率 (Answer Acc)</span>
-        <span class="legend-item"><i class="legend-swatch" style="background:#dc2626"></i> 解析丢失 parse_loss（gold 页未进索引 → 换结构化/视觉解析）</span>
-        <span class="legend-item"><i class="legend-swatch" style="background:#d97706"></i> 排序丢失 rank_loss（进了索引未进前 5 → 加混合重排）</span>
-        <span class="legend-item"><i class="legend-swatch" style="background:#7c3aed"></i> 命中仍答错 PRL（上下文已有依据仍错 → 调生成模型/Prompt）</span>
+        <span class="legend-item"><i class="legend-swatch" style="background:#1a7f37"></i> 正确率 (Answer Acc)</span>
+        <span class="legend-item"><i class="legend-swatch" style="background:#cf222e"></i> 解析丢失 parse_loss（标准证据页未入库，建议切换结构化或视觉解析）</span>
+        <span class="legend-item"><i class="legend-swatch" style="background:#bc4c00"></i> 排序丢失 rank_loss（已入库未进前 5，建议引入混合检索与重排）</span>
+        <span class="legend-item"><i class="legend-swatch" style="background:#8250df"></i> 命中仍答错 PRL（前 5 含证据页仍错，建议优化生成模型或提示词）</span>
       </div>
     </div>
     {% endif %}
@@ -1498,28 +1528,27 @@ _TEMPLATE = """\
     <div class="chart-grid">
       <div class="chart-box">
         <h3>
-          <span>Recall@k 曲线（总体桶 macro）</span>
-          <span class="meta" style="font-weight:500">Top-k 页级召回增益</span>
+          <span>Recall@k 曲线（总体分域宏平均）</span>
+          <span class="meta" style="font-weight:500">Top-k 页级召回率</span>
         </h3>
         <svg viewBox="0 0 {{ svg.width }} {{ svg.height }}" style="width:100%;display:block">
           <defs>
             {% for item in svg.series %}
             <linearGradient id="rd-rc-grad-{{ loop.index0 }}" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="{{ item.color }}" stop-opacity="0.22"/>
+              <stop offset="0%" stop-color="{{ item.color }}" stop-opacity="0.12"/>
               <stop offset="100%" stop-color="{{ item.color }}" stop-opacity="0.0"/>
             </linearGradient>
             {% endfor %}
           </defs>
           {% for label in svg.y_labels %}
           <line x1="46" y1="{{ label.line_y }}" x2="{{ svg.width - 18 }}" y2="{{ label.line_y }}" stroke="var(--chart-grid)" stroke-dasharray="3,3"/>
-          <text x="40" y="{{ label.y }}" font-size="11.2" text-anchor="end" fill="var(--muted)">{{ label.text }}</text>
+          <text x="40" y="{{ label.y }}" font-size="11" text-anchor="end" fill="var(--muted)">{{ label.text }}</text>
           {% endfor %}
           {% for item in svg.series %}
           <polygon points="{{ item.area_points }}" fill="url(#rd-rc-grad-{{ loop.index0 }})"/>
-          <polyline fill="none" stroke="{{ item.color }}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="{{ item.points }}"/>
+          <polyline fill="none" stroke="{{ item.color }}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" points="{{ item.points }}"/>
           {% for pt in item.dots %}
-          <circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="7" fill="{{ item.color }}" opacity="0.14"/>
-          <circle class="rd-tip-node" cx="{{ pt.x }}" cy="{{ pt.y }}" r="4.2" fill="var(--surface)" stroke="{{ item.color }}" stroke-width="2.4"
+          <circle class="rd-tip-node" cx="{{ pt.x }}" cy="{{ pt.y }}" r="3.8" fill="var(--surface)" stroke="{{ item.color }}" stroke-width="2"
                   data-tip-title="{{ item.name }} · Recall@{{ pt.k }}"
                   data-tip-body="页级召回率：{{ pt.val_str }}（截断 Top-{{ pt.k }}）">
             <title>{{ item.name }} {{ pt.tip }}</title>
@@ -1527,7 +1556,7 @@ _TEMPLATE = """\
           {% endfor %}
           {% endfor %}
           {% for label in svg.x_labels %}
-          <text x="{{ label.x }}" y="{{ svg.height - 10 }}" font-size="11.5" font-weight="600" text-anchor="middle" fill="var(--muted)">{{ label.text }}</text>
+          <text x="{{ label.x }}" y="{{ svg.height - 10 }}" font-size="11" font-weight="600" text-anchor="middle" fill="var(--muted)">{{ label.text }}</text>
           {% endfor %}
         </svg>
         <div class="legend-strip" style="margin-top:8px">
@@ -1539,13 +1568,13 @@ _TEMPLATE = """\
 
       <div class="chart-box">
         <h3>
-          <span>成本 vs 效果帕累托分布（单问成本 vs {{ pareto.y_title }}）</span>
+          <span>成本与效果帕累托分布（单问成本 vs {{ pareto.y_title }}）</span>
           <span class="badge badge-ok">帕累托前沿</span>
         </h3>
         <svg viewBox="0 0 {{ pareto.width }} {{ pareto.height }}" style="width:100%;display:block">
-          <rect x="{{ pareto.sweet_x }}" y="{{ pareto.sweet_y }}" width="{{ pareto.sweet_w }}" height="{{ pareto.sweet_h }}" rx="8"
+          <rect x="{{ pareto.sweet_x }}" y="{{ pareto.sweet_y }}" width="{{ pareto.sweet_w }}" height="{{ pareto.sweet_h }}" rx="4"
                 fill="var(--chart-sweet)" stroke="var(--chart-sweet-stroke)" stroke-dasharray="4,4"/>
-          <text x="{{ pareto.sweet_x + 8 }}" y="{{ pareto.sweet_y + 15 }}" font-size="10.8" font-weight="650" fill="var(--ok)">★ 高性价比甜点区</text>
+          <text x="{{ pareto.sweet_x + 8 }}" y="{{ pareto.sweet_y + 15 }}" font-size="10.5" font-weight="600" fill="var(--ok)">帕累托优效低耗区间</text>
           <line x1="48" y1="{{ pareto.height - 34 }}" x2="{{ pareto.width - 22 }}" y2="{{ pareto.height - 34 }}" stroke="var(--chart-axis)"/>
           <line x1="48" y1="20" x2="48" y2="{{ pareto.height - 34 }}" stroke="var(--chart-axis)"/>
           {% for tick in pareto.y_ticks %}
@@ -1553,28 +1582,28 @@ _TEMPLATE = """\
           <text x="42" y="{{ tick.y + 4 }}" font-size="11" text-anchor="end" fill="var(--muted)">{{ tick.label }}</text>
           {% endfor %}
           {% if pareto.frontier_path %}
-          <path d="{{ pareto.frontier_path }}" fill="none" stroke="var(--ok)" stroke-width="2" stroke-dasharray="6,4" opacity="0.88"/>
+          <path d="{{ pareto.frontier_path }}" fill="none" stroke="var(--ok)" stroke-width="1.8" stroke-dasharray="5,4" opacity="0.88"/>
           {% endif %}
           {% for pt in pareto.points %}
-          <circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ 13 if pt.is_pareto else 9 }}" fill="{{ pt.color }}" opacity="{{ 0.18 if pt.is_pareto else 0.10 }}"/>
-          <circle class="rd-tip-node" cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ 6.2 if pt.is_pareto else 5.2 }}" fill="{{ pt.color }}" stroke="var(--surface)" stroke-width="2"
-                  data-tip-title="{{ pt.name }}{% if pt.is_pareto %} ★ 帕累托最优{% endif %}"
+          <circle cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ 10 if pt.is_pareto else 7 }}" fill="{{ pt.color }}" opacity="{{ 0.14 if pt.is_pareto else 0.08 }}"/>
+          <circle class="rd-tip-node" cx="{{ pt.x }}" cy="{{ pt.y }}" r="{{ 5.5 if pt.is_pareto else 4.6 }}" fill="{{ pt.color }}" stroke="var(--surface)" stroke-width="1.8"
+                  data-tip-title="{{ pt.name }}{% if pt.is_pareto %}（帕累托最优）{% endif %}"
                   data-tip-body="单问成本：¥{{ pt.cost_str }}/题 · {{ pareto.y_title }}：{{ pt.score_str }} · 建库：{{ pt.per_1k_str }}/千页">
             <title>{{ pt.name }}：¥{{ pt.cost_str }}/题，{{ pareto.y_title }}={{ pt.score_str }}</title>
           </circle>
-          <text x="{{ pt.lx }}" y="{{ pt.ly }}" font-size="11.5" font-weight="680" text-anchor="{{ pt.anchor }}" fill="{{ pt.color }}">{{ pt.name }} (¥{{ pt.cost_str }})</text>
+          <text x="{{ pt.lx }}" y="{{ pt.ly }}" font-size="11" font-weight="600" text-anchor="{{ pt.anchor }}" fill="{{ pt.color }}">{{ pt.name }} (¥{{ pt.cost_str }})</text>
           {% endfor %}
-          <text x="{{ pareto.width / 2 }}" y="{{ pareto.height - 8 }}" font-size="11.2" text-anchor="middle" fill="var(--muted)">单问标准成本（元/题，越靠左上角性价比越高）</text>
+          <text x="{{ pareto.width / 2 }}" y="{{ pareto.height - 8 }}" font-size="11" text-anchor="middle" fill="var(--muted)">单问标准成本（元/题，越靠左上综合性价比越高）</text>
         </svg>
-        <p class="meta" style="margin:8px 0 0">绿色虚线连接帕累托最优解（同成本质量最高 / 同质量成本最低）；标准成本按冷启动 list 价核算。</p>
+        <p class="meta" style="margin:8px 0 0">虚线连接帕累托前沿方案（同成本效果最优或同效果成本最低）；标准成本按冷启动目录价核算。</p>
       </div>
     </div>
   </section>
 
   <section id="sec-tco" class="sec-block">
     <div class="sec-head">
-      <h2>企业生产落地 TCO 预算测算器 &amp; 成本延迟账本</h2>
-      <span class="meta">拖动业务规模滑块，实时推演各管线「建库一次性成本 + 月度问答成本 = 首月总预算」</span>
+      <h2>生产环境 TCO 成本测算与延迟账本</h2>
+      <span class="meta">按业务文档规模与日均问答量核算各管线「建库一次性成本 + 月度问答成本 = 首月总预算」</span>
     </div>
 
     <div class="tco-panel">
@@ -1582,7 +1611,7 @@ _TEMPLATE = """\
         <div class="tco-controls">
           <div class="slider-group">
             <label for="rd-tco-pages">
-              <span>📚 文档库规模（千页）</span>
+              <span>文档库规模（千页）</span>
               <span class="slider-val" id="rd-tco-pages-lbl">50 千页 (50,000 页)</span>
             </label>
             <input type="range" class="rd-slider" id="rd-tco-pages" min="1" max="500" step="1" value="50" oninput="rdUpdateTco()">
@@ -1591,7 +1620,7 @@ _TEMPLATE = """\
 
           <div class="slider-group">
             <label for="rd-tco-qpd">
-              <span>💬 日均问答量（次/天）</span>
+              <span>日均问答量（次/天）</span>
               <span class="slider-val" id="rd-tco-qpd-lbl">1,000 次/天</span>
             </label>
             <input type="range" class="rd-slider" id="rd-tco-qpd" min="50" max="10000" step="50" value="1000" oninput="rdUpdateTco()">
@@ -1599,14 +1628,14 @@ _TEMPLATE = """\
           </div>
 
           <div>
-            <div class="meta" style="margin-bottom:6px;font-weight:600">快速套用企业场景预设：</div>
+            <div class="meta" style="margin-bottom:5px;font-weight:600">典型业务规模预设：</div>
             <div class="tco-presets">
               <button type="button" class="preset-btn" onclick="rdSetTcoPreset(10, 200)">团队知识库 (10k页 · 200问/天)</button>
               <button type="button" class="preset-btn" onclick="rdSetTcoPreset(50, 1000)">部门级生产 (50k页 · 1k问/天)</button>
-              <button type="button" class="preset-btn" onclick="rdSetTcoPreset(200, 5000)">集团级中台 (200k页 · 5k问/天)</button>
+              <button type="button" class="preset-btn" onclick="rdSetTcoPreset(200, 5000)">企业级中台 (200k页 · 5k问/天)</button>
             </div>
           </div>
-          <div class="meta" id="rd-tco-summary">按每月 30 天核算；质量达标线默认为最高管线效果的 80%。</div>
+          <div class="meta" id="rd-tco-summary">按每月 30 天核算；质量达标线默认为最高管线得分的 80%。</div>
         </div>
 
         <div>
@@ -1620,9 +1649,9 @@ _TEMPLATE = """\
             </div>
             {% endfor %}
           </div>
-          <div class="legend-strip" style="margin-top:10px">
-            <span class="legend-item"><i class="legend-swatch" style="background:#64748b"></i> 建库一次性成本（文档千页 × 元/千页）</span>
-            <span class="legend-item"><i class="legend-swatch" style="background:#2563eb"></i> 月度问答成本（日均问答 × 30天 × 元/题）</span>
+          <div class="legend-strip" style="margin-top:8px">
+            <span class="legend-item"><i class="legend-swatch" style="background:var(--muted)"></i> 建库一次性成本（文档千页 × 元/千页）</span>
+            <span class="legend-item"><i class="legend-swatch" style="background:#0969da"></i> 月度问答成本（日均问答 × 30天 × 元/题）</span>
           </div>
         </div>
       </div>
@@ -1663,10 +1692,10 @@ _TEMPLATE = """\
     </div>
 
     {% if faith_rows %}
-    <div class="matrix-card" style="margin-top:14px">
+    <div class="matrix-card" style="margin-top:12px">
       <div class="matrix-card-head">
         <span class="matrix-card-title">忠实度与幻觉诊断（Faithfulness · 仅做诊断，不单独排名）</span>
-        <span class="badge badge-info">断言级核验</span>
+        <span class="badge badge-neutral">断言级核验</span>
       </div>
       <div class="table-scroll">
         <table>
@@ -1698,7 +1727,7 @@ _TEMPLATE = """\
 
   <section id="sec-badcase" class="sec-block">
     <div class="sec-head">
-      <h2>逐题下钻与按题横向对比（Badcase 诊断台）</h2>
+      <h2>逐题下钻与按题横向对比</h2>
       <span class="meta" id="rd-visible-stat">支持按分域、错题分歧、归因阶段与关键词即时过滤</span>
     </div>
 
@@ -1710,7 +1739,7 @@ _TEMPLATE = """\
       <button type="button" class="pill" data-view="flat" onclick="rdSetView('flat', this)">
         <span>逐条运行明细</span><span class="pill-cnt">{{ drill_rows|length }}</span>
       </button>
-      <span style="color:var(--border-strong)">|</span>
+      <span style="color:var(--border)">|</span>
       {% endif %}
       <button type="button" class="pill active" data-bucket="all" onclick="rdSetBucket('all', this)">
         <span>全部领域</span><span class="pill-cnt" data-cnt-bucket="all">{{ nav_counts.all }}</span>
@@ -1727,7 +1756,7 @@ _TEMPLATE = """\
       <button type="button" class="pill" data-bucket="formula" onclick="rdSetBucket('formula', this)">
         <span>公式</span><span class="pill-cnt" data-cnt-bucket="formula">{{ nav_counts.formula }}</span>
       </button>
-      <span style="color:var(--border-strong)">|</span>
+      <span style="color:var(--border)">|</span>
       <button type="button" class="pill" data-filter="bad" onclick="rdToggleBad(this)">
         <span>错题/管线分歧</span><span class="pill-cnt" id="rd-cnt-bad">{{ nav_counts.bad }}</span>
       </button>
@@ -1742,7 +1771,7 @@ _TEMPLATE = """\
           <span class="badge badge-info">{{ q.bucket_label }}</span>
           <code class="qid-chip">{{ q.qid }}</code>
           <span class="sbs-q">{{ q.question }}</span>
-          <span class="meta" style="margin-left:auto">Gold 证据页：<code class="qid-chip">{{ q.gold_pages }}</code></span>
+          <span class="meta" style="margin-left:auto">标准证据页：<code class="qid-chip">{{ q.gold_pages }}</code></span>
         </div>
         {% if q.reference %}
         <div class="sbs-ref-bar"><b>标准参考答案：</b>{{ q.reference }}</div>
@@ -1750,7 +1779,7 @@ _TEMPLATE = """\
         <div class="sbs-cols">
           {% for c in q.cells %}
           <div class="sbs-col {{ 'col-win' if c.label == 'CORRECT' else ('col-bad' if c.label in ('INCORRECT','UNPARSABLE') or c.error else '') }}"
-               style="border-top: 3px solid {{ c.pipe_color }}">
+               style="border-top: 2px solid {{ c.pipe_color }}">
             <div class="sbs-col-top">
               <span style="display:inline-flex;align-items:center;gap:6px">
                 <span class="pipe-dot" style="background:{{ c.pipe_color }}"></span>
@@ -1782,12 +1811,12 @@ _TEMPLATE = """\
     {% endif %}
 
     <div id="rd-view-flat" class="{{ 'hidden' if sbs_rows and pipelines|length > 1 else '' }}">
-      <p class="meta" style="margin:0 0 8px">共 {{ drill_rows|length }} 条运行记录。点开题面查看完整答案与 Judge 理由；error 非空行为单题失败隔离记录。</p>
+      <p class="meta" style="margin:0 0 8px">共 {{ drill_rows|length }} 条运行记录（可点击顶栏「导出 CSV 明细」在 Excel 中筛选批注）。点开题面查看完整回答与 Judge 理由。</p>
       <div class="matrix-card">
         <div class="table-scroll">
           <table>
             <thead>
-              <tr><th>qid</th><th>分域</th><th>管线</th><th>判定</th><th>归因诊断</th><th>nDCG@10</th><th>命中页</th><th>gold 页</th><th>问题 / 答案 / judge</th></tr>
+              <tr><th>qid</th><th>分域</th><th>管线</th><th>判定</th><th>归因诊断</th><th>nDCG@10</th><th>命中页</th><th>标准证据页</th><th>问题 / 答案 / Judge</th></tr>
             </thead>
             <tbody>
               {% for r in drill_rows %}
@@ -1811,7 +1840,7 @@ _TEMPLATE = """\
                     <summary style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ r.question }}</summary>
                     <div class="sbs-ans" style="margin:6px 0 4px"><b>答案：</b>{{ r.answer_html }}</div>
                     {% if r.reference %}<p style="margin:3px 0;color:var(--ink-2)"><b>参考：</b>{{ r.reference }}</p>{% endif %}
-                    {% if r.reason %}<p style="margin:3px 0;color:var(--muted)"><b>judge：</b>{{ r.reason }}{% if r.missing %}（缺要点：{{ r.missing }}）{% endif %}</p>{% endif %}
+                    {% if r.reason %}<p style="margin:3px 0;color:var(--muted)"><b>Judge：</b>{{ r.reason }}{% if r.missing %}（缺要点：{{ r.missing }}）{% endif %}</p>{% endif %}
                   </details>
                 </td>
               </tr>
@@ -1828,7 +1857,7 @@ _TEMPLATE = """\
     · {% if judge %}judge={{ judge.model }}{% else %}judge=未启用{% endif %}
     · qa_sha256 {{ manifest.qa_sha256[:12] }} · 并发 {{ manifest.concurrency.questions }}
     · seeds {{ manifest.seeds }}<br>
-    符号 ▲▼ 只认 Holm 校正后的配对随机化检验 p 值；次要指标差值仅供探索性诊断。本报告由确定性模板生成，零外部网络依赖，未经任何 LLM 撰写结论。
+    符号 ▲▼ 仅对应 Holm 校正后的配对随机化检验显著结果；次要指标差值仅供探索性诊断。本报告由确定性模板生成，零外部网络依赖，未经任何大语言模型润色结论。
   </footer>
 
   <div id="rd-tooltip" class="rd-tooltip hidden">
@@ -1840,6 +1869,7 @@ _TEMPLATE = """\
 <script>
   var rdTcoData = {{ tco_json|safe }};
   var rdCountsByView = {{ counts_json|safe }};
+  var rdCsvRows = {{ csv_json|safe }};
   var rdState = {
     view: "{{ 'sbs' if sbs_rows and pipelines|length > 1 else 'flat' }}",
     bucket: "all",
@@ -1849,11 +1879,9 @@ _TEMPLATE = """\
 
   function rdSyncThemeBtn() {
     var cur = document.documentElement.getAttribute('data-theme') || 'light';
-    var icon = document.getElementById('rd-theme-icon');
     var lbl = document.getElementById('rd-theme-label');
-    if (icon && lbl) {
-      icon.textContent = cur === 'dark' ? '☀️' : '🌙';
-      lbl.textContent = cur === 'dark' ? '浅色' : '深色';
+    if (lbl) {
+      lbl.textContent = cur === 'dark' ? '浅色外观' : '深色外观';
     }
   }
   function rdToggleTheme() {
@@ -1864,6 +1892,30 @@ _TEMPLATE = """\
     rdSyncThemeBtn();
   }
 
+  function rdCsvCell(val) {
+    var s = (val === null || val === undefined) ? '' : String(val);
+    if (s.indexOf('"') !== -1 || s.indexOf(',') !== -1 || s.indexOf('\\n') !== -1 || s.indexOf('\\r') !== -1) {
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    return s;
+  }
+  function rdExportCsv() {
+    var headers = ['qid', '分域', '管线', '问题', '模型回答', '标准参考答案', 'Judge判定', '归因阶段', 'nDCG@10', '命中页', '标准证据页', 'Judge理由'];
+    var lines = [headers.map(rdCsvCell).join(',')];
+    for (var i = 0; i < rdCsvRows.length; i++) {
+      lines.push(rdCsvRows[i].map(rdCsvCell).join(','));
+    }
+    var blob = new Blob(['\\uFEFF' + lines.join('\\r\\n')], { type: 'text/csv;charset=utf-8;' });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement('a');
+    link.setAttribute('href', url);
+    link.setAttribute('download', 'ragdoctor_details.csv');
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(function() { URL.revokeObjectURL(url); }, 250);
+  }
+
   function rdFocusRadar(idx) {
     var activeIdx = idx >= 0 ? idx : rdState.pinnedRadar;
     document.querySelectorAll('.radar-poly').forEach(function(g) {
@@ -1871,13 +1923,13 @@ _TEMPLATE = """\
       var poly = g.querySelector('polygon');
       if (activeIdx < 0) {
         g.style.opacity = '1';
-        if (poly) { poly.setAttribute('fill-opacity', '0.14'); poly.setAttribute('stroke-width', '2.3'); }
+        if (poly) { poly.setAttribute('fill-opacity', '0.12'); poly.setAttribute('stroke-width', '2'); }
       } else if (gIdx === activeIdx) {
         g.style.opacity = '1';
-        if (poly) { poly.setAttribute('fill-opacity', '0.30'); poly.setAttribute('stroke-width', '3.2'); }
+        if (poly) { poly.setAttribute('fill-opacity', '0.26'); poly.setAttribute('stroke-width', '2.8'); }
       } else {
         g.style.opacity = '0.22';
-        if (poly) { poly.setAttribute('fill-opacity', '0.06'); poly.setAttribute('stroke-width', '1.6'); }
+        if (poly) { poly.setAttribute('fill-opacity', '0.05'); poly.setAttribute('stroke-width', '1.4'); }
       }
     });
   }
@@ -1959,17 +2011,17 @@ _TEMPLATE = """\
       }
       var badges = '';
       if (isWin) {
-        badges += '<span class="badge badge-ok">★ 最省钱达标管线</span> ';
+        badges += '<span class="badge badge-ok">达标最低成本方案</span> ';
       } else if (cheapestName === c.d.pipeline && !c.qualified) {
         badges += '<span class="badge badge-warn">低价但效果未达标</span> ';
       }
       if (c.d.score !== null) {
-        badges += '<span class="badge badge-info">' + c.d.score_metric + ' ' + c.d.score.toFixed(1) + '%</span>';
+        badges += '<span class="badge badge-neutral">' + c.d.score_metric + ' ' + c.d.score.toFixed(1) + '%</span>';
       }
       html += '<div class="tco-row' + (isWin ? ' tco-winner' : '') + '">';
       html += '<div class="tco-row-head">';
-      html += '<span style="display:inline-flex;align-items:center;gap:7px"><span class="pipe-dot" style="background:' + c.d.color + '"></span><b>' + c.d.pipeline + '</b> ' + badges + '</span>';
-      html += '<span style="font-size:15px;font-weight:760;color:var(--ink)">' + (c.hasPrice ? ('首月总预算 ' + rdFmtMoney(c.total)) : '价格待补充 (?)') + '</span>';
+      html += '<span style="display:inline-flex;align-items:center;gap:6px"><span class="pipe-dot" style="background:' + c.d.color + '"></span><b>' + c.d.pipeline + '</b> ' + badges + '</span>';
+      html += '<span style="font-size:13.5px;font-weight:700;color:var(--ink)">' + (c.hasPrice ? ('首月总预算 ' + rdFmtMoney(c.total)) : '价格待补充 (?)') + '</span>';
       html += '</div>';
       html += '<div class="tco-bar-track">';
       if (c.hasPrice) {
@@ -1979,7 +2031,7 @@ _TEMPLATE = """\
       html += '</div>';
       html += '<div class="tco-row-foot">';
       if (c.hasPrice) {
-        html += '<span>建库一次性：<b>' + rdFmtMoney(c.idxCost) + '</b> (¥' + c.d.per_1k.toFixed(4) + '/千页) + 月度问答：<b>' + rdFmtMoney(c.qCost) + '</b> (¥' + c.d.per_query.toFixed(4) + '/题)</span>';
+        html += '<span>建库：<b>' + rdFmtMoney(c.idxCost) + '</b> (¥' + c.d.per_1k.toFixed(4) + '/千页) + 月问答：<b>' + rdFmtMoney(c.qCost) + '</b> (¥' + c.d.per_query.toFixed(4) + '/题)</span>';
       } else {
         html += '<span>缺少完整单价配置，暂无法推演生产预算</span>';
       }
@@ -2056,7 +2108,7 @@ _TEMPLATE = """\
     }
   }
 
-  /* Custom Silky Floating Tooltip Delegation */
+  /* Floating Tooltip Delegation */
   (function() {
     var tip = document.getElementById('rd-tooltip');
     var tipT = document.getElementById('rd-tip-t');
@@ -2281,8 +2333,8 @@ def _flip(cmp: dict | None) -> dict | None:
 def _radar_svg(
     pipelines: list[str], matrix: dict, has_judge: bool, color_map: dict[str, str]
 ) -> dict:
-    width, height = 420, 320
-    cx, cy, radius = 210.0, 166.0, 102.0
+    width, height = 420, 310
+    cx, cy, radius = 210.0, 162.0, 98.0
     use_judge = has_judge and any(
         _lookup(matrix.get((p, OVERALL_BUCKET)), "correctness:correctness") is not None
         for p in pipelines
@@ -2391,7 +2443,7 @@ def _radar_svg(
 def _recall_svg(
     summary: dict, pipelines: list[str], ks: list[int], color_map: dict[str, str]
 ) -> dict:
-    width, height, left, top = 540, 246, 46, 20
+    width, height, left, top = 540, 240, 46, 20
     plot_w, plot_h = width - left - 18, height - top - 36
     bottom_y = top + plot_h
     series = []
@@ -2458,7 +2510,7 @@ def _pareto_svg(
     has_judge: bool,
     color_map: dict[str, str],
 ) -> dict:
-    width, height, left, top = 540, 246, 48, 22
+    width, height, left, top = 540, 240, 48, 22
     plot_w, plot_h = width - left - 22, height - top - 34
     spec = "correctness:correctness" if has_judge else "retrieval:ndcg@10"
     if has_judge and not any(
@@ -2481,7 +2533,6 @@ def _pareto_svg(
     min_cost = min((p[1] for p in raw_pts), default=0.0)
     span_cost = max(max_cost - min_cost, max_cost * 0.25, 1e-6)
 
-    # 计算帕累托最优集合（成本越低越好，分数越高越好）
     pareto_names: set[str] = set()
     best_s = -1.0
     for name, c_val, s_val, _ in sorted(raw_pts, key=lambda item: (item[1], -item[2])):
@@ -2494,7 +2545,7 @@ def _pareto_svg(
         norm_x = 0.45 if len(raw_pts) == 1 else (c_val - min_cost) / span_cost
         x = round(left + 26 + norm_x * (plot_w - 56), 1)
         y = round(top + (1.0 - max(0.0, min(1.0, s_val))) * plot_h, 1)
-        ly = round(y + 18, 1) if y < top + 22 else round(y - 11, 1)
+        ly = round(y + 17, 1) if y < top + 22 else round(y - 10, 1)
         if x > width - 95:
             anchor, lx = "end", round(x - 8, 1)
         elif x < left + 55:
@@ -2557,10 +2608,10 @@ def _failure_bars(
         prl = max(0.0, float(f.get("prl") or 0.0))
         total = acc + p_loss + r_loss + prl or 1.0
         parts = [
-            ("正确答对", acc, "#059669", "检索命中且 Judge 判定回答正确"),
-            ("解析丢失", p_loss, "#dc2626", "Gold 证据页未进入索引，需升级 PDF/OCR/视觉解析"),
-            ("排序丢失", r_loss, "#d97706", "证据页在索引中但未进 Top-5，需混合检索与 Rerank"),
-            ("命中仍答错", prl, "#7c3aed", "Top-5 已含证据页仍答错，需优化生成模型或 Prompt"),
+            ("正确答对", acc, "#1a7f37", "检索命中且 Judge 判定回答正确"),
+            ("解析丢失", p_loss, "#cf222e", "标准证据页未进入索引，建议切换结构化或视觉解析"),
+            ("排序丢失", r_loss, "#bc4c00", "证据页已在索引中但未进前 5，建议引入混合检索与重排"),
+            ("命中仍答错", prl, "#8250df", "前 5 已含证据页仍答错，建议优化生成模型或提示词"),
         ]
         segs = []
         for stage, val, color, desc in parts:
@@ -2579,31 +2630,31 @@ def _failure_bars(
                 )
         losses = [
             (
-                "换结构化/视觉解析",
+                "切换结构化或视觉解析",
                 p_loss,
                 "rx-bad",
-                "首要失分来自解析丢失：建议针对扫描件/复杂表格切换 MinerU 或多模态视觉解析。",
+                "首要失分来自解析丢失：建议针对扫描件或复杂表格切换结构化或视觉解析。",
             ),
             (
-                "加混合重排",
+                "引入混合检索与重排",
                 r_loss,
                 "rx-warn",
-                "首要失分来自排序丢失：建议启用稠密+稀疏混合检索并挂载 Cross-Encoder 重排。",
+                "首要失分来自排序丢失：建议启用稠密+稀疏混合检索并接入重排模型。",
             ),
             (
-                "调生成模型",
+                "优化生成模型或提示词",
                 prl,
                 "rx-purple",
-                "首要失分来自命中仍答错 (PRL)：建议升级生成端大模型或强化数值/表格阅读指令。",
+                "首要失分来自命中仍答错 (PRL)：建议升级生成模型或强化数值与表格抽取指令。",
             ),
         ]
         top_advice, top_val, rx_cls, rx_desc = max(losses, key=lambda kv: kv[1])
         if top_val >= 0.05:
-            rx_text = f"{top_advice} ({top_val * 100:.0f}%)"
+            rx_text = f"建议：{top_advice} ({top_val * 100:.0f}%)"
         else:
-            rx_text = "架构表现稳健"
+            rx_text = "建议：维持当前管线配置"
             rx_cls = "rx-ok"
-            rx_desc = "各阶段失分均低于 5%，当前管线整体表现稳健。"
+            rx_desc = "各阶段失分均低于 5%，当前管线整体表现稳定。"
         bars.append(
             {
                 "pipeline": name,
@@ -2680,8 +2731,8 @@ def _drill_and_sbs(
             raw_idx = json.loads(idx_path.read_text(encoding="utf-8"))
             for pname, val in raw_idx.items():
                 indexed_by_pipe[pname] = indexed_pages_of([IndexRecord.model_validate(val)])
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError, KeyError):
+            indexed_by_pipe = {}
 
     rows: list[dict] = []
     by_qid: dict[str, dict[str, dict]] = {}
@@ -2774,6 +2825,40 @@ def _drill_and_sbs(
             }
         )
     return rows, sbs_rows
+
+
+def _csv_payload(drill_rows: list[dict]) -> list[list[str]]:
+    """构造导出 CSV 明细行（顺序严格对齐前端表头 12 列）。"""
+    out: list[list[str]] = []
+    for r in drill_rows:
+        ans_cell = f"[运行失败] {r['error']}" if r["error"] else r["answer"]
+        reason = r["reason"]
+        missing = r["missing"]
+        if reason and missing:
+            judge_note = f"{reason}（缺要点：{missing}）"
+        elif reason:
+            judge_note = reason
+        elif missing:
+            judge_note = f"缺要点：{missing}"
+        else:
+            judge_note = ""
+        out.append(
+            [
+                r["qid"],
+                r["bucket_label"],
+                r["pipeline"],
+                r["question"],
+                ans_cell,
+                r["reference"],
+                r["label"] or "—",
+                r["stage_badge"] or "—",
+                r["ndcg"],
+                r["hit_pages"],
+                r["gold_pages"],
+                judge_note,
+            ]
+        )
+    return out
 
 
 def _hit_pages(record: Any) -> list[dict]:
@@ -2884,16 +2969,6 @@ def _count_map(items: list[dict], bad_key: str) -> dict[str, int]:
     return res
 
 
-def _domain_icon(bucket: str) -> str:
-    return {
-        "text": "📄",
-        "table": "📊",
-        "scan": "🖨️",
-        "formula": "∑",
-        OVERALL_BUCKET: "🌐",
-    }.get(bucket, "📁")
-
-
 def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
     """渲染单文件交互式 HTML 报告，返回完整 HTML 文本（调用方负责写盘）。"""
     run_dir = Path(run_dir)
@@ -2933,7 +3008,7 @@ def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
     if qa_path and Path(qa_path).is_file():
         try:
             queries = {q.qid: q for q in load_qa(qa_path)}
-        except Exception:
+        except (OSError, ValueError, TypeError):
             queries = {}
 
     has_judge = bool(manifest.get("judge"))
@@ -2972,7 +3047,7 @@ def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
     conclusions = []
     for bucket, sentence in summary.get("conclusions", {}).items():
         prefix = f"{bucket}："
-        body = sentence[len(prefix) :] if sentence.startswith(prefix) else sentence
+        body = sentence.removeprefix(prefix)
         best_in_bkt = None
         best_bkt_score = -1.0
         for p in pipelines:
@@ -2983,16 +3058,15 @@ def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
 
         if "领先" in body:
             badge_text, badge_cls = "显著领先", "badge-ok"
-            action = f"推荐该域路由至 {best_in_bkt}" if best_in_bkt else "采纳显著占优管线"
+            action = f"将该域路由至 {best_in_bkt}" if best_in_bkt else "采用显著占优管线"
         elif "样本仅" in body or "不足" in body:
             badge_text, badge_cls = "样本较少", "badge-warn"
-            action = "建议扩充该域评测集至 ≥10 题"
+            action = "扩充该域评测集至 ≥10 题后再做显著性判定"
         else:
-            badge_text, badge_cls = "无显著差", "badge-info"
-            action = "效果相当，建议优先选低成本管线"
+            badge_text, badge_cls = "无显著差", "badge-neutral"
+            action = "效果相当，优先选用低成本管线"
         conclusions.append(
             {
-                "icon": _domain_icon(bucket),
                 "label": _BUCKET_LABELS.get(bucket, bucket),
                 "body": body,
                 "badge_text": badge_text,
@@ -3004,6 +3078,7 @@ def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
     drill_rows, sbs_rows = _drill_and_sbs(run_dir, queries, pipelines, color_map)
     f_bars = _failure_bars(pipelines, matrix, color_map)
     tco_data = _tco_payload(summary, pipelines, matrix, has_judge, color_map)
+    csv_rows = _csv_payload(drill_rows)
 
     sbs_cnt = _count_map(sbs_rows, "has_bad_or_diff")
     flat_cnt = _count_map(drill_rows, "is_bad")
@@ -3034,10 +3109,11 @@ def render_html(run_dir: str | Path, *, main_metric: str | None = None) -> str:
         ),
         pareto=_pareto_svg(summary, pipelines, matrix, has_judge, color_map),
         cost_rows=_cost_rows(summary, manifest, color_map),
-        tco_json=json.dumps(tco_data, ensure_ascii=False).replace("</", "<\\/"),
+        tco_json=_safe_json(tco_data),
         faith_rows=_faith_rows(summary, pipelines, color_map),
         drill_rows=drill_rows,
         sbs_rows=sbs_rows,
         nav_counts=default_cnt,
-        counts_json=json.dumps({"sbs": sbs_cnt, "flat": flat_cnt}, ensure_ascii=False),
+        counts_json=_safe_json({"sbs": sbs_cnt, "flat": flat_cnt}),
+        csv_json=_safe_json(csv_rows),
     ).replace("\x00", "")
